@@ -13,8 +13,11 @@ database opens and keeps it current as rows are inserted, appended and deleted.
 ```rust
 pub fn configure() -> ApplicationBuilder {
     Application::configure().duckdb(|duck| {
-        duck.migrations(duck_migrations())
-            .search_index(SearchIndex::table("posts").columns(["title", "body"]).stemmer(Stemmer::English));
+        duck.migrations(duck_migrations()).search_index(
+            SearchIndex::table("posts")
+                .columns(["title", "body"])
+                .stemmer(Stemmer::English),
+        );
     })
 }
 ```
