@@ -10,6 +10,8 @@ The first release: DuckDB for Laravel Rust 0.4.
 
 ### Added
 
+- The `bundled` feature, on by default, compiles DuckDB with its Parquet and JSON support into
+  the binary; docs.rs builds the documentation without it.
 - `Application::configure().duckdb(|duck| ..)`, which reads `DuckDbConfig` from `DUCKDB_*`
   variables and makes the server the process that owns the DuckDB files: it opens them as it
   starts, and writes everything and closes them as it stops. Calling it twice adds to the first

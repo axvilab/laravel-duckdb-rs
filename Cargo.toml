@@ -17,6 +17,10 @@ categories = ["database", "web-programming"]
 include = ["src/**", "Cargo.toml", "README.md", "LICENSE-MIT", "LICENSE-APACHE", "CHANGELOG.md"]
 
 [features]
+default = ["bundled"]
+## DuckDB compiled from source into your binary, with its JSON and Parquet support. On by default;
+## turned off only to build the documentation without compiling DuckDB.
+bundled = ["duckdb/bundled", "duckdb/json", "duckdb/parquet"]
 ## Attaching the application's own database, and `duckdb:archive`, for an application on PostgreSQL.
 postgres = ["app-database", "laravel-rust/database-postgres"]
 ## The same for an application on SQLite.
@@ -27,12 +31,14 @@ mysql = ["app-database", "laravel-rust/database-mysql"]
 app-database = ["laravel-rust/database", "dep:url", "dep:percent-encoding"]
 
 [package.metadata.docs.rs]
+# The documentation needs DuckDB's Rust API, not DuckDB itself: no C++ build on docs.rs.
+no-default-features = true
 features = ["postgres", "sqlite", "mysql"]
 
 [dependencies]
 laravel-duckdb-macros = { version = "=0.1.0", path = "macros" }
 laravel-rust = { version = "0.4", default-features = false }
-duckdb = { version = "~1.20001.0", features = ["bundled", "json", "parquet"] }
+duckdb = { version = "~1.20001.0", default-features = false }
 tokio = { version = "1", features = ["sync", "time", "rt"] }
 jiff = "1"
 uuid = "1"
