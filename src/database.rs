@@ -15,6 +15,8 @@ use tokio::sync::mpsc;
 use crate::config::ConnectionConfig;
 use crate::extension;
 use crate::job::{Job, Pending, job, lock};
+use crate::sql::literal;
+use crate::trace::Listeners;
 use crate::writer::{Batch, Step, Writer};
 use crate::{Error, Result};
 
@@ -33,8 +35,29 @@ struct Workers {
     interrupts: Vec<Arc<InterruptHandle>>,
 }
 
+/// What sets up a database that just opened, before anything else reaches it, such as
+/// attaching the application's database.
+pub(crate) type Preparation = Box<dyn FnOnce(&duckdb::Connection) -> Result<()> + Send>;
+
+/// Everything a database opens with.
+pub(crate) struct Opening {
+    /// The connection's name.
+    pub(crate) name: String,
+    pub(crate) config: ConnectionConfig,
+    /// The file's absolute path, or `None` for a database in memory.
+    pub(crate) path: Option<PathBuf>,
+    /// Where extensions are installed, or `None` for DuckDB's own directory.
+    pub(crate) extensions: Option<PathBuf>,
+    /// The absolute directories SQL may reach files in, without external access.
+    pub(crate) allowed_directories: Vec<PathBuf>,
+    pub(crate) listeners: Listeners,
+    pub(crate) prepare: Preparation,
+}
+
 /// An open database and its threads.
 pub(crate) struct Database {
+    name: String,
+    listeners: Listeners,
     query_timeout: Option<Duration>,
     lanes: Mutex<Option<Lanes>>,
     closing: Arc<AtomicBool>,
@@ -47,27 +70,48 @@ struct Lanes {
 }
 
 impl Database {
-    /// Opens the database and starts its threads. Blocking: it may replay the write-ahead log.
-    ///
-    /// `path` is the file's absolute path, or `None` for a database in memory; extensions come
-    /// from `extensions`, DuckDB's own directory when `None`.
-    pub(crate) fn open(config: &ConnectionConfig, path: Option<&Path>, extensions: Option<&Path>) -> Result<Self> {
-        let claim = path.map(FileClaim::take).transpose()?;
-        let connection = connect(config, path, extensions)?;
+    /// Opens the database, loads its extensions, prepares it, closes it to the outside as its
+    /// config says, and starts its threads. Blocking: it may replay the write-ahead log.
+    pub(crate) fn open(opening: Opening) -> Result<Self> {
+        let Opening {
+            name,
+            config,
+            path,
+            extensions,
+            allowed_directories,
+            listeners,
+            prepare,
+        } = opening;
+        let claim = path.as_deref().map(FileClaim::take).transpose()?;
+        let connection = connect(&config, path.as_deref(), extensions.as_deref())?;
         for extension in &config.extensions {
             extension::load(&connection, *extension)?;
         }
+        prepare(&connection)?;
+        close_off(&connection, &config, &allowed_directories)?;
         let closing = Arc::new(AtomicBool::new(false));
         let readers = Workers::start("duckdb-read", &connection, config.readers.get(), &closing)?;
         let heavy = Workers::start("duckdb-heavy", &connection, config.heavy_readers.get(), &closing)?;
         // The writer keeps the first connection and the claim on the file, and closes both last.
-        let writer = Writer::start(connection, claim, config)?;
+        let writer = Writer::start(connection, claim, &config)?;
 
         Ok(Self {
+            name,
+            listeners,
             query_timeout: config.query_timeout,
             lanes: Mutex::new(Some(Lanes { writer, readers, heavy })),
             closing,
         })
+    }
+
+    /// The name of the connection the database belongs to.
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The application's query listeners.
+    pub(crate) const fn listeners(&self) -> &Listeners {
+        &self.listeners
     }
 
     /// How long a query may wait and run.
@@ -111,8 +155,8 @@ impl Database {
     }
 
     /// Begins a transaction on the writer, once the writes queued before it are done, and
-    /// returns the sender of its steps.
-    pub(crate) async fn begin(&self) -> Result<mpsc::UnboundedSender<Step>> {
+    /// returns the sender of its steps, and how long `BEGIN` took.
+    pub(crate) async fn begin(&self) -> Result<(mpsc::UnboundedSender<Step>, Duration)> {
         let (begun, steps) = self.with_lanes(|lanes| lanes.writer.begin())?;
         let begun = match self.query_timeout {
             None => begun.await,
@@ -120,9 +164,9 @@ impl Database {
                 .await
                 .map_err(|_| Error::Timeout(timeout))?,
         };
-        begun.map_err(|_| Error::Closed)??;
+        let took = begun.map_err(|_| Error::Closed)??;
 
-        Ok(steps)
+        Ok((steps, took))
     }
 
     fn with_lanes<T>(&self, use_lanes: impl FnOnce(&Lanes) -> Result<T>) -> Result<T> {
@@ -215,12 +259,41 @@ fn connect(config: &ConnectionConfig, path: Option<&Path>, extensions: Option<&P
     if let Some(limit) = config.memory_limit {
         settings = settings.max_memory(&limit.to_string())?;
     }
+    if let Some(size) = config.max_temp_directory_size {
+        settings = settings.with("max_temp_directory_size", size.to_string())?;
+    }
 
     let Some(path) = path else {
         return Ok(duckdb::Connection::open_in_memory_with_flags(settings)?);
     };
 
     duckdb::Connection::open_with_flags(path, settings).map_err(|error| Error::opening(&error, path))
+}
+
+/// Closes the open database to the outside as `config` says: without external access, SQL
+/// reaches only the files in `allowed_directories`, the database's own files and its temporary
+/// directory, and no other database or URL; with the configuration locked, SQL can't change
+/// DuckDB's settings. Both last until the database closes, for every connection to it.
+fn close_off(
+    connection: &duckdb::Connection,
+    config: &ConnectionConfig,
+    allowed_directories: &[PathBuf],
+) -> Result<()> {
+    if !config.external_access {
+        if !allowed_directories.is_empty() {
+            let directories: Vec<_> = allowed_directories
+                .iter()
+                .map(|directory| literal(&directory.to_string_lossy()))
+                .collect();
+            connection.execute_batch(&format!("SET allowed_directories = [{}]", directories.join(", ")))?;
+        }
+        connection.execute_batch("SET enable_external_access = false")?;
+    }
+    if config.lock_configuration {
+        connection.execute_batch("SET lock_configuration = true")?;
+    }
+
+    Ok(())
 }
 
 impl Workers {

@@ -208,7 +208,7 @@ fn check(what: &str, actual: u64, expected: u64) -> Result<()> {
     }
 
     Err(Error::Query(format!(
-        "{actual} rows were {what} instead of {expected}, so nothing was archived; the table changed while it ran"
+        "rows {what}: {actual} instead of {expected}, so nothing was archived; the table changed while it ran"
     )))
 }
 

@@ -9,6 +9,7 @@ use duckdb::types::Value;
 use crate::append::{batch, flush_on, queue};
 use crate::database::{Database, Lane};
 use crate::manager::manager;
+use crate::trace::{timed, traced};
 use crate::transaction::{Link, Transaction, joined, transaction_on, transaction_with_attempts_on};
 use crate::{Decode, DuckDbConfig, Encode, Error, FromRow, IntoRow, Param, Result, Row};
 
@@ -167,8 +168,8 @@ impl Query<'_> {
     /// [`Error::Conflict`] when a transaction that hasn't committed changed the same rows.
     pub async fn execute(mut self) -> Result<u64> {
         let (sql, params) = self.prepared()?;
-        self.run(Lane::Writer, move |connection| {
-            let changed = connection.prepare(&sql)?.execute(duckdb::params_from_iter(params))?;
+        self.run(Lane::Writer, false, sql, move |connection, sql| {
+            let changed = connection.prepare(sql)?.execute(duckdb::params_from_iter(params))?;
             Ok(u64::try_from(changed).unwrap_or(u64::MAX))
         })
         .await
@@ -197,8 +198,10 @@ impl Query<'_> {
             return Err(Error::Query("unprepared SQL can't have bindings".to_owned()));
         }
         let sql = std::mem::take(&mut self.sql);
-        self.run(Lane::Writer, move |connection| Ok(connection.execute_batch(&sql)?))
-            .await
+        self.run(Lane::Writer, false, sql, |connection, sql| {
+            Ok(connection.execute_batch(sql)?)
+        })
+        .await
     }
 
     /// Runs `COPY (query) TO destination` on the heavy readers, or in the query's
@@ -206,8 +209,8 @@ impl Query<'_> {
     pub(crate) async fn copy_to(mut self, destination: String) -> Result<u64> {
         let (sql, params) = self.prepared()?;
         let sql = format!("COPY ({}) TO {destination}", sql.trim().trim_end_matches(';'));
-        self.run(Lane::Heavy, move |connection| {
-            let written = connection.prepare(&sql)?.execute(duckdb::params_from_iter(params))?;
+        self.run(Lane::Heavy, false, sql, move |connection, sql| {
+            let written = connection.prepare(sql)?.execute(duckdb::params_from_iter(params))?;
             Ok(u64::try_from(written).unwrap_or(u64::MAX))
         })
         .await
@@ -217,8 +220,10 @@ impl Query<'_> {
     async fn fetch(mut self, limit: Option<usize>) -> Result<Vec<Row>> {
         let lane = if self.heavy { Lane::Heavy } else { Lane::Reader };
         let (sql, params) = self.prepared()?;
-        self.run(lane, move |connection| read_rows(connection, &sql, params, limit))
-            .await
+        self.run(lane, true, sql, move |connection, sql| {
+            read_rows(connection, sql, params, limit)
+        })
+        .await
     }
 
     /// Takes the SQL and its values, or the error of a binding that can't run.
@@ -234,24 +239,40 @@ impl Query<'_> {
         Ok((std::mem::take(&mut self.sql), params))
     }
 
-    /// Runs `work` in the query's transaction, in the task's transaction on the same
-    /// connection, or on `lane`.
+    /// Runs `work` with `sql` in the query's transaction, in the task's transaction on the same
+    /// connection, or on `lane`, in a `db_query` span; `read` tells the listeners whether a read
+    /// method ran it.
     async fn run<T: Send + 'static>(
         self,
         lane: Lane,
-        work: impl FnOnce(&duckdb::Connection) -> Result<T> + Send + 'static,
+        read: bool,
+        sql: String,
+        work: impl FnOnce(&duckdb::Connection, &str) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        let database = match self.target {
-            Target::Transaction(link) => return link.run(work).await,
-            Target::Default => database(None).await?,
-            Target::Named(name) => database(Some(&name)).await?,
+        let (database, link) = match self.target {
+            Target::Transaction(link) => (Arc::clone(link.database()), Some(link)),
+            Target::Default => with_transaction(database(None).await?),
+            Target::Named(name) => with_transaction(database(Some(&name)).await?),
         };
-        if let Some(link) = joined(&database) {
-            return link.run(work).await;
-        }
+        let sql: Arc<str> = sql.into();
+        let thread_sql = Arc::clone(&sql);
+        let work = timed(move |connection| work(connection, &thread_sql));
+        let run = async {
+            match link {
+                Some(link) => link.run(work).await,
+                None => database.run(lane, work).await,
+            }
+        };
 
-        database.run(lane, work).await
+        traced(&database, &sql, read, run).await
     }
+}
+
+/// `database`, with the transaction the current task runs on it, if any.
+fn with_transaction(database: Arc<Database>) -> (Arc<Database>, Option<Link>) {
+    let link = joined(&database);
+
+    (database, link)
 }
 
 /// The open database of the connection `name`, or of the default connection.

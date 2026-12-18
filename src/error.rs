@@ -67,8 +67,9 @@ pub enum Error {
     ExtensionNotEnabled(Extension),
     /// The application's own database can't be attached, with the reason.
     AppDatabase(String),
-    /// The path is outside the directories that [`export`](crate::export) may write into; add
-    /// its directory with [`DuckDbConfig::allow_directory`](crate::DuckDbConfig::allow_directory).
+    /// The path is outside the directories DuckDB may reach files in, or that
+    /// [`export`](crate::export) may write into; add its directory with
+    /// [`DuckDbConfig::allow_directory`](crate::DuckDbConfig::allow_directory).
     PathNotAllowed(PathBuf),
     /// A column is missing or its value doesn't read as the type asked for.
     Decode {
@@ -118,6 +119,16 @@ fn is_conflict(message: &str) -> bool {
     message.contains("Conflict on ") || message.contains("write-write conflict")
 }
 
+/// The path in DuckDB's `Permission Error: Cannot access file "<path>" - file system operations
+/// are disabled by configuration`, which it gives for a file outside the allowed directories.
+fn refused_path(message: &str) -> Option<PathBuf> {
+    let rest = message.strip_prefix("Permission Error: Cannot access ")?;
+    let (_, rest) = rest.split_once('"')?;
+    let (path, rest) = rest.split_once('"')?;
+
+    rest.contains("disabled by configuration").then(|| PathBuf::from(path))
+}
+
 impl From<duckdb::Error> for Error {
     fn from(error: duckdb::Error) -> Self {
         let message = error.to_string();
@@ -126,6 +137,9 @@ impl From<duckdb::Error> for Error {
         }
         if is_conflict(&message) {
             return Self::Conflict(message);
+        }
+        if let Some(path) = refused_path(&message) {
+            return Self::PathNotAllowed(path);
         }
 
         Self::Query(message)
@@ -175,7 +189,7 @@ impl fmt::Display for Error {
             Self::AppDatabase(message) => write!(f, "the application's database can't be attached: {message}"),
             Self::PathNotAllowed(path) => write!(
                 f,
-                "{} isn't in a directory DuckDB may export into; allow it with `DuckDbConfig::allow_directory`",
+                "{} isn't in a directory DuckDB may use; allow it with `DuckDbConfig::allow_directory`",
                 path.display()
             ),
             Self::Decode { column, message } => write!(f, "the DuckDB column `{column}` can't be read: {message}"),
@@ -197,6 +211,24 @@ mod tests {
 
         assert_eq!(lock_holder(message), Some(750_187));
         assert_eq!(lock_holder("Conflicting lock is held in /srv/app by user www"), None);
+    }
+
+    #[test]
+    fn a_file_outside_the_allowed_directories_is_read_from_duckdbs_message() {
+        let message = "Permission Error: Cannot access file \"/etc/passwd\" - file system operations are disabled by \
+                       configuration";
+
+        assert_eq!(refused_path(message), Some(PathBuf::from("/etc/passwd")));
+        assert_eq!(
+            refused_path(
+                "Permission Error: Cannot access directory \"/srv/x\" - file system operations are disabled by configuration"
+            ),
+            Some(PathBuf::from("/srv/x"))
+        );
+        assert_eq!(
+            refused_path("Permission Error: Attaching Postgres databases is disabled through configuration"),
+            None
+        );
     }
 
     #[test]

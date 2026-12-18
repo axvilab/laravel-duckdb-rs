@@ -4,13 +4,15 @@
 
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot};
 
 use crate::database::Database;
 use crate::job::job;
 use crate::query::{Query, database};
-use crate::writer::{Outcome, Step};
+use crate::trace::traced;
+use crate::writer::{BEGIN, Outcome, Step};
 use crate::{Error, Result};
 
 tokio::task_local! {
@@ -26,6 +28,11 @@ pub(crate) struct Link {
 }
 
 impl Link {
+    /// The database the transaction runs on.
+    pub(crate) const fn database(&self) -> &Arc<Database> {
+        &self.database
+    }
+
     /// Runs `work` inside the transaction, with the connection's query timeout. Dropping the
     /// future interrupts the query, which fails the transaction.
     pub(crate) async fn run<T: Send + 'static>(
@@ -93,14 +100,17 @@ impl Transaction {
         self.link.run(work).await
     }
 
-    async fn end(self, outcome: Outcome) -> Result<()> {
+    /// Commits or rolls back, and returns how long that took.
+    async fn end(self, outcome: Outcome) -> Result<((), Duration)> {
         let (reply, answer) = oneshot::channel();
         self.link
             .steps
             .send(Step::End { outcome, reply })
             .map_err(|_| Error::Closed)?;
 
-        answer.await.map_err(|_| Error::Closed)?
+        let took = answer.await.map_err(|_| Error::Closed)??;
+
+        Ok(((), took))
     }
 }
 
@@ -177,8 +187,11 @@ where
     if joined(&database).is_some() {
         return Err(Error::NestedTransaction.into());
     }
-    let steps = database.begin().await?;
-    let link = Link { database, steps };
+    let steps = traced(&database, BEGIN, false, database.begin()).await?;
+    let link = Link {
+        database: Arc::clone(&database),
+        steps,
+    };
     let mut running = RUNNING.try_with(Clone::clone).unwrap_or_default();
     running.push(link.clone());
     let mut transaction = Transaction { link };
@@ -189,7 +202,7 @@ where
     } else {
         Outcome::Rollback
     };
-    transaction.end(outcome).await?;
+    traced(&database, outcome.sql(), false, transaction.end(outcome)).await?;
 
     result
 }

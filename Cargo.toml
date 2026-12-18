@@ -1,5 +1,5 @@
 [workspace]
-members = ["macros"]
+members = ["macros", "examples/guide", "examples/guide/stats-package"]
 
 [package]
 name = "laravel-duckdb"
@@ -7,11 +7,12 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT OR Apache-2.0"
-description = "DuckDB for Laravel Rust: queries, typed rows and one process that owns the file"
+description = "DuckDB for Laravel Rust: analytics queries, fast appends, migrations, reports over the app's own database and Parquet archives"
 repository = "https://github.com/axvilab/laravel-duckdb-rs"
+homepage = "https://axvi.dev/packages/laravel-duckdb"
 documentation = "https://docs.rs/laravel-duckdb"
 readme = "README.md"
-keywords = ["laravel", "duckdb", "analytics", "database", "olap"]
+keywords = ["laravel-rust", "duckdb", "analytics", "parquet", "laravel"]
 categories = ["database", "web-programming"]
 include = ["src/**", "Cargo.toml", "README.md", "LICENSE-MIT", "LICENSE-APACHE", "CHANGELOG.md"]
 
@@ -26,7 +27,7 @@ mysql = ["app-database", "laravel-rust/database-mysql"]
 app-database = ["laravel-rust/database", "dep:url", "dep:percent-encoding"]
 
 [package.metadata.docs.rs]
-all-features = true
+features = ["postgres", "sqlite", "mysql"]
 
 [dependencies]
 laravel-duckdb-macros = { version = "=0.1.0", path = "macros" }

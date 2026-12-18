@@ -41,24 +41,39 @@ pub(crate) const ALIAS: &str = "app";
 /// PostgreSQL through DuckDB's `postgres` extension, SQLite through `sqlite`, MySQL and MariaDB
 /// through `mysql`. The extension must be enabled on the DuckDB connection with
 /// [`ConnectionConfig::extension`](crate::ConnectionConfig::extension) or `DUCKDB_EXTENSIONS`,
-/// and installed with `duckdb:extensions:install`. Attaching twice does nothing;
-/// [`ConnectionConfig::attach_app_database`](crate::ConnectionConfig::attach_app_database)
-/// attaches it as the database opens.
+/// and installed with `duckdb:extensions:install`. Attaching twice does nothing.
+///
+/// Once a database is open, DuckDB attaches nothing more unless the connection
+/// [allows external access](crate::ConnectionConfig::allow_external_access). Attach the
+/// application's database as the file opens instead, with `DUCKDB_ATTACH_APP_DATABASE=true` or
+/// [`ConnectionConfig::attach_app_database`](crate::ConnectionConfig::attach_app_database);
+/// then this call finds it attached and does nothing.
 ///
 /// # Errors
 ///
 /// Returns [`Error::ExtensionNotEnabled`] when the connection doesn't load the extension the
-/// database needs, [`Error::AppDatabase`] when the application's database can't be read from
-/// the config, or DuckDB's error when it can't connect.
+/// database needs; [`Error::AppDatabase`] when the application's database can't be read from
+/// the config, or isn't attached yet on a connection without external access; or DuckDB's
+/// error when it can't connect.
 pub async fn attach_app_database() -> Result<()> {
     let manager = manager().await?;
     let name = manager.default_connection();
     let database = manager.database(name).await?;
-    let extensions = manager.connection_config(name)?.extensions.clone();
+    let config = manager.connection_config(name)?;
+    let extensions = config.extensions.clone();
+    let external_access = config.external_access;
     let app = AppDatabase::from_config()?;
 
     database
         .run(Lane::Writer, move |connection| {
+            require_extension(&app, &extensions)?;
+            if !external_access && !is_attached(connection)? {
+                return Err(Error::AppDatabase(
+                    "the DuckDB connection has no external access, so it attaches the application's database only as \
+                     it opens: set `DUCKDB_ATTACH_APP_DATABASE=true`"
+                        .to_owned(),
+                ));
+            }
             attach(connection, &app, &extensions, AccessMode::ReadOnly)
         })
         .await
@@ -72,10 +87,7 @@ pub(crate) fn attach(
     enabled: &BTreeSet<Extension>,
     access: AccessMode,
 ) -> Result<()> {
-    let extension = app.extension();
-    if !enabled.contains(&extension) {
-        return Err(Error::ExtensionNotEnabled(extension));
-    }
+    require_extension(app, enabled)?;
     if is_attached(connection)? {
         return Ok(());
     }
@@ -102,6 +114,16 @@ pub(crate) fn attach(
     connection
         .execute_batch(&sql)
         .map_err(|error| Error::Query(app.redact(&error.to_string())))
+}
+
+/// Fails with [`Error::ExtensionNotEnabled`] unless `enabled` has the extension `app` needs.
+fn require_extension(app: &AppDatabase, enabled: &BTreeSet<Extension>) -> Result<()> {
+    let extension = app.extension();
+    if !enabled.contains(&extension) {
+        return Err(Error::ExtensionNotEnabled(extension));
+    }
+
+    Ok(())
 }
 
 /// Whether something is attached as `app`.

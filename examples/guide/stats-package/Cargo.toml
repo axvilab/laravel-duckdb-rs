@@ -1,0 +1,10 @@
+[package]
+name = "stats-package"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.99"
+publish = false
+
+[dependencies]
+laravel-duckdb = { path = "../../.." }
+laravel-rust = { version = "0.4", default-features = false }

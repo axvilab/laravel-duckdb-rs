@@ -4,12 +4,14 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT OR Apache-2.0"
-description = "The macros of laravel-duckdb"
+description = "The query, migration and derive macros of laravel-duckdb"
 repository = "https://github.com/axvilab/laravel-duckdb-rs"
+homepage = "https://axvi.dev/packages/laravel-duckdb"
 documentation = "https://docs.rs/laravel-duckdb"
-keywords = ["laravel", "duckdb", "derive"]
-categories = ["database"]
-include = ["src/**", "Cargo.toml", "LICENSE-MIT", "LICENSE-APACHE"]
+readme = "README.md"
+keywords = ["laravel-rust", "duckdb", "derive", "macros"]
+categories = ["database", "development-tools::procedural-macro-helpers"]
+include = ["src/**", "Cargo.toml", "README.md", "LICENSE-MIT", "LICENSE-APACHE"]
 
 [lib]
 proc-macro = true

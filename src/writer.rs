@@ -35,9 +35,10 @@ pub(crate) struct Batch {
 /// A transaction's next step, sent while it runs on the writer.
 pub(crate) enum Step {
     Run(Job),
+    /// Ends the transaction; the reply says how long the `COMMIT` or `ROLLBACK` took.
     End {
         outcome: Outcome,
-        reply: oneshot::Sender<Result<()>>,
+        reply: oneshot::Sender<Result<Duration>>,
     },
 }
 
@@ -48,10 +49,23 @@ pub(crate) enum Outcome {
     Rollback,
 }
 
-/// A transaction waiting for the writer: it begins, answers `begun`, and runs `steps` until
-/// the last one ends it. When `steps` closes first, it rolls back.
+impl Outcome {
+    /// The SQL that ends a transaction this way.
+    pub(crate) const fn sql(self) -> &'static str {
+        match self {
+            Self::Commit => "COMMIT",
+            Self::Rollback => "ROLLBACK",
+        }
+    }
+}
+
+/// The SQL that begins a transaction.
+pub(crate) const BEGIN: &str = "BEGIN TRANSACTION";
+
+/// A transaction waiting for the writer: it begins, answers `begun` with how long that took, and
+/// runs `steps` until the last one ends it. When `steps` closes first, it rolls back.
 struct Begin {
-    begun: oneshot::Sender<Result<()>>,
+    begun: oneshot::Sender<Result<Duration>>,
     steps: tokio_mpsc::UnboundedReceiver<Step>,
 }
 
@@ -157,7 +171,7 @@ impl Writer {
     }
 
     /// Queues a transaction: the answer comes once it has begun, and the sender takes its steps.
-    pub(crate) fn begin(&self) -> Result<(oneshot::Receiver<Result<()>>, tokio_mpsc::UnboundedSender<Step>)> {
+    pub(crate) fn begin(&self) -> Result<(oneshot::Receiver<Result<Duration>>, tokio_mpsc::UnboundedSender<Step>)> {
         let (begun, answer) = oneshot::channel();
         let (steps, receiver) = tokio_mpsc::unbounded_channel();
         self.send(Message::Transaction(Begin { begun, steps: receiver }))?;
@@ -235,6 +249,18 @@ struct Live<'c> {
 struct Lost {
     rows: usize,
     error: String,
+}
+
+impl std::fmt::Display for Lost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (rows, were) = if self.rows == 1 {
+            ("row", "was")
+        } else {
+            ("rows", "were")
+        };
+
+        write!(f, "{} {rows} appended to DuckDB {were} lost: {}", self.rows, self.error)
+    }
 }
 
 /// What a close that ran out of time dropped.
@@ -422,12 +448,7 @@ impl<'c> State<'c> {
         self.since = None;
 
         if let Some(lost) = self.unlogged.take() {
-            tracing::error!(
-                rows = lost.rows,
-                "{} rows appended to DuckDB were lost: {}",
-                lost.rows,
-                lost.error
-            );
+            tracing::error!(rows = lost.rows, "{lost}");
         }
     }
 
@@ -457,10 +478,7 @@ impl<'c> State<'c> {
     fn report(&mut self) -> Result<()> {
         match self.unreported.take() {
             None => Ok(()),
-            Some(lost) => Err(Error::Query(format!(
-                "{} rows appended to DuckDB were lost: {}",
-                lost.rows, lost.error
-            ))),
+            Some(lost) => Err(Error::Query(lost.to_string())),
         }
     }
 }
@@ -476,7 +494,11 @@ fn open_appender<'c>(connection: &'c duckdb::Connection, (table, columns): &Key)
 /// whose steps stop coming, because its caller went away, rolls back.
 fn transaction(connection: &duckdb::Connection, interrupt: &Arc<InterruptHandle>, begin: Begin) {
     let Begin { begun, mut steps } = begin;
-    let started = connection.execute_batch("BEGIN TRANSACTION").map_err(Error::from);
+    let clock = Instant::now();
+    let started = connection
+        .execute_batch(BEGIN)
+        .map(|()| clock.elapsed())
+        .map_err(Error::from);
     let failed = started.is_err();
     let _ = begun.send(started);
     if failed {
@@ -495,16 +517,19 @@ fn transaction(connection: &duckdb::Connection, interrupt: &Arc<InterruptHandle>
     let _ = connection.execute_batch("ROLLBACK");
 }
 
-fn end(connection: &duckdb::Connection, outcome: Outcome) -> Result<()> {
-    if outcome == Outcome::Rollback {
-        return Ok(connection.execute_batch("ROLLBACK")?);
+/// Commits or rolls back, and returns how long that took.
+fn end(connection: &duckdb::Connection, outcome: Outcome) -> Result<Duration> {
+    let started = Instant::now();
+    let ended = connection.execute_batch(outcome.sql());
+    if let Err(error) = ended {
+        // DuckDB rolls back a commit that fails; this makes sure, and fails when it already has.
+        if outcome == Outcome::Commit {
+            let _ = connection.execute_batch("ROLLBACK");
+        }
+        return Err(Error::from(error));
     }
 
-    connection.execute_batch("COMMIT").map_err(|error| {
-        // DuckDB rolls back a commit that fails; this makes sure, and fails when it already has.
-        let _ = connection.execute_batch("ROLLBACK");
-        Error::from(error)
-    })
+    Ok(started.elapsed())
 }
 
 /// Writes everything in the write-ahead log into the file. A checkpoint fails while another

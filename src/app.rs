@@ -5,6 +5,7 @@
 use std::time::Duration;
 
 use jiff::ZonedDateTimeArithmetic;
+use laravel::config::app::Environment;
 use laravel::config::{Config, Env};
 use laravel::container::{Container, Registrar};
 use laravel::foundation::{ApplicationBuilder, Host, ServiceProvider};
@@ -12,6 +13,7 @@ use laravel::foundation::{ApplicationBuilder, Host, ServiceProvider};
 use crate::database::Lane;
 use crate::maintenance::{Retention, exact, retain};
 use crate::manager::{Manager, manager};
+use crate::trace::Listeners;
 use crate::{DuckDbConfig, Error, Migrations, Result, commands};
 
 /// Adds DuckDB to an application.
@@ -41,6 +43,30 @@ pub trait RegistersDuckDb {
     /// Without migrations: `Application::configure().duckdb(|_| {})`.
     #[must_use]
     fn duckdb(self, configure: impl FnOnce(&mut DuckDb) + 'static) -> Self;
+
+    /// Gives each test application a DuckDB database of its own, in memory, with the migrations
+    /// run, in the shape of Laravel Rust's `refresh_database`:
+    ///
+    /// ```ignore
+    /// use laravel::foundation::ApplicationBuilder;
+    /// use laravel_duckdb::RegistersDuckDb;
+    ///
+    /// pub fn configure() -> ApplicationBuilder {
+    ///     crate::app::configure()
+    ///         .for_testing(env!("CARGO_MANIFEST_DIR"))
+    ///         .refresh_duckdb()
+    /// }
+    /// ```
+    ///
+    /// The default connection lives in memory, whatever `DUCKDB_PATH` says, and opens as the
+    /// application boots, running every migration; it's gone when the application drops. Tests
+    /// running at the same time never share it. Other connections stay as they're configured.
+    ///
+    /// It adds DuckDB to the application as [`duckdb`](Self::duckdb) does, so it works with or
+    /// without that call. The application fails to boot unless `APP_ENV` is `testing`, as test
+    /// applications are, and when a migration fails.
+    #[must_use]
+    fn refresh_duckdb(self) -> Self;
 }
 
 impl RegistersDuckDb for ApplicationBuilder {
@@ -49,6 +75,10 @@ impl RegistersDuckDb for ApplicationBuilder {
             providers.add(DuckDbServiceProvider);
         })
         .with_services(|app| configure(app.duckdb()))
+    }
+
+    fn refresh_duckdb(self) -> Self {
+        self.duckdb(|duck| duck.refresh = true)
     }
 }
 
@@ -59,6 +89,8 @@ pub struct DuckDb {
     pub(crate) migrations: Migrations,
     pub(crate) retention: Vec<Retention>,
     pub(crate) compaction: Option<Duration>,
+    /// Whether each test gets a database of its own in memory: `refresh_duckdb`.
+    pub(crate) refresh: bool,
     /// Whether the service provider registered itself already, when `.duckdb(..)` runs twice.
     registered: bool,
 }
@@ -138,6 +170,7 @@ const NEVER: Duration = Duration::from_hours(10 * 365 * 24);
 impl ServiceProvider for DuckDbServiceProvider {
     fn config(&self, config: &mut Config, env: &Env) {
         config.set(DuckDbConfig::from_env(env));
+        config.set(Listeners::default());
     }
 
     fn register(&self, app: &mut Registrar) {
@@ -148,12 +181,14 @@ impl ServiceProvider for DuckDbServiceProvider {
         let config = app.config().section::<DuckDbConfig>().clone();
         let base_path = app.config().app.base_path.clone();
         let shutdown_timeout = *app.config().server.shutdown_timeout;
+        let listeners = app.config().section::<Listeners>().clone();
         app.singleton(move |app| {
             let config = config.clone();
             let base_path = base_path.clone();
+            let listeners = listeners.clone();
             async move {
                 let duck = app.resolve::<DuckDb>().await?;
-                Ok(Manager::new(config, base_path, shutdown_timeout, &duck))
+                Ok(Manager::new(config, base_path, shutdown_timeout, listeners, &duck))
             }
         });
 
@@ -178,14 +213,28 @@ impl ServiceProvider for DuckDbServiceProvider {
         commands::register(app.commands());
     }
 
-    /// Refuses to start with two migrations of the same name.
+    /// Refuses to start with two migrations of the same name. With `refresh_duckdb`, opens the
+    /// test's database in memory, which runs the migrations.
     async fn boot(&self, app: &Container) -> laravel::Result<()> {
-        let duplicates = app.resolve::<DuckDb>().await?.migrations.duplicates();
-        if duplicates.is_empty() {
+        let duck = app.resolve::<DuckDb>().await?;
+        let duplicates = duck.migrations.duplicates();
+        if !duplicates.is_empty() {
+            return Err(Error::DuplicateMigrations(duplicates.into_iter().map(str::to_owned).collect()).into());
+        }
+        if !duck.refresh {
             return Ok(());
         }
+        let environment = &app.config().app.env;
+        if *environment != Environment::Testing {
+            return Err(laravel::Error::msg(format!(
+                "`refresh_duckdb` replaces the DuckDB database, so it only runs when `APP_ENV` is `testing`, not \
+                 `{environment}`"
+            )));
+        }
+        let manager = app.resolve::<Manager>().await?;
+        manager.database(manager.default_connection()).await?;
 
-        Err(Error::DuplicateMigrations(duplicates.into_iter().map(str::to_owned).collect()).into())
+        Ok(())
     }
 }
 
@@ -228,16 +277,20 @@ fn log_failure(manager: &Manager, name: &str, error: &Error) {
 }
 
 /// Runs the retention rules that are due on the default connection, when the server holds it.
+/// While it doesn't, no rule counts as run, so each runs as soon as the file opens.
 async fn apply_retention() -> Result<()> {
     let manager = manager().await?;
-    let rules = manager.due_retention();
-    if rules.is_empty() {
+    if !manager.has_retention() {
         return Ok(());
     }
     // A connection that doesn't open is the open tick's to log.
     let Ok(database) = manager.database(manager.default_connection()).await else {
         return Ok(());
     };
+    let rules = manager.due_retention();
+    if rules.is_empty() {
+        return Ok(());
+    }
 
     let now = laravel::now().timestamp();
     let outcomes = database

@@ -69,6 +69,20 @@
 //!
 //! [`export`] writes a query's rows into a Parquet, CSV or JSON file inside the directories
 //! [`DuckDbConfig::allow_directory`] allows.
+//!
+//! # Security
+//!
+//! Once a database is open, its SQL reaches only the files in those directories, no other
+//! database or URL, and can't change DuckDB's settings;
+//! [`ConnectionConfig::allow_external_access`] and [`ConnectionConfig::unlock_configuration`]
+//! open a connection up.
+//!
+//! # Tracing and tests
+//!
+//! Each query runs in the framework's `db_query` span, with `db.system.name = "duckdb"` and its
+//! SQL without values, and [`listen`] hears each one that succeeds.
+//! [`RegistersDuckDb::refresh_duckdb`] gives each test application a migrated database of its own
+//! in memory.
 
 mod app;
 mod append;
@@ -89,6 +103,7 @@ mod migrations;
 mod query;
 mod row;
 mod sql;
+mod trace;
 mod transaction;
 mod value;
 mod writer;
@@ -97,7 +112,7 @@ pub use crate::app::{DuckDb, DuckDbRegistrar, RegistersDuckDb, close, is_owner};
 pub use crate::append::{IntoRow, append, flush};
 #[cfg(feature = "app-database")]
 pub use crate::attach::attach_app_database;
-pub use crate::config::{AccessMode, ConnectionConfig, DuckDbConfig, MemoryLimit, Storage};
+pub use crate::config::{AccessMode, ByteSize, ConnectionConfig, DuckDbConfig, Storage};
 pub use crate::error::{Error, Result};
 pub use crate::export::{Format, export};
 pub use crate::extension::Extension;
@@ -107,6 +122,7 @@ pub use crate::migrations::Migrations;
 pub use crate::migrations::{Migration as __Migration, Step as __Step, StepFuture as __StepFuture};
 pub use crate::query::{Connection, Query, connection};
 pub use crate::row::{ColumnIndex, FromRow, Row};
+pub use crate::trace::{QueryInfo, listen};
 pub use crate::transaction::{Transaction, transaction, transaction_with_attempts};
 pub use crate::value::{Decode, Encode, Json, Param};
 

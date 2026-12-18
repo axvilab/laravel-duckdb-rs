@@ -118,6 +118,36 @@ async fn a_rule_runs_again_only_after_its_interval() {
 }
 
 #[laravel::test]
+async fn a_rule_that_could_not_run_runs_as_soon_as_the_file_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("app.duckdb");
+    let mut holder = hold::hold(&path);
+    let app = retaining(&path);
+
+    let while_held = app.tick("duckdb-retention").await;
+    drop(holder.stdin.take());
+    holder.wait().unwrap();
+    app.scope(async || {
+        duck::query!(
+            "CREATE TABLE events (path VARCHAR, created_at TIMESTAMP);
+             INSERT INTO events VALUES ('/old', TIMESTAMP '2026-01-01 00:00:00');
+             CREATE SCHEMA audit;
+             CREATE TABLE audit.visits (seen_on DATE);"
+        )
+        .unprepared()
+        .await
+    })
+    .await
+    .unwrap();
+    app.tick("duckdb-retention").await.unwrap();
+    let left = app.scope(async || events().await).await;
+
+    assert!(while_held.is_ok(), "{while_held:?}");
+    assert_eq!(left, 0, "the tick while the file was held didn't count as a run");
+    app.scope(async || duck::close().await).await.unwrap();
+}
+
+#[laravel::test]
 async fn a_failing_rule_does_not_stop_the_others() {
     let app = common::configure_with([("DUCKDB_PATH", ":memory:")], |duck| {
         duck.retention(Retention::table("missing").keep(1.day()))

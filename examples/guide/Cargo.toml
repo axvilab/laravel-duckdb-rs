@@ -1,0 +1,17 @@
+# The code the documentation in docs/ shows, compiled and run: `tests/pages.rs` checks that every
+# Rust block of the pages is in this crate, and that the pages' links and front matter hold.
+[package]
+name = "guide"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.99"
+publish = false
+
+[dependencies]
+laravel-duckdb = { path = "../..", features = ["postgres"] }
+laravel-rust = { version = "0.4", default-features = false }
+tracing = "0.1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tempfile = "3"

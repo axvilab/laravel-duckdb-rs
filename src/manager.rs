@@ -12,10 +12,11 @@ use tokio::sync::{OnceCell, RwLock};
 
 use crate::app::DuckDb;
 use crate::config::{ConnectionConfig, Storage};
-use crate::database::{Database, Lane, blocking};
+use crate::database::{Database, Lane, Opening, Preparation, blocking};
 use crate::job::lock;
 use crate::maintenance::{self, Compacted, Retention};
 use crate::migrations::{Migrations, Ran, drop_all, migrate, ran};
+use crate::trace::Listeners;
 use crate::{AccessMode, DuckDbConfig, Error, Result};
 
 tokio::task_local! {
@@ -30,6 +31,8 @@ pub(crate) struct Manager {
     base_path: PathBuf,
     /// The longest a close may take: the server's `shutdown_timeout`.
     shutdown_timeout: Duration,
+    /// The application's query listeners.
+    listeners: Listeners,
     /// The migrations of the default connection, which run as it opens.
     migrations: Migrations,
     /// The retention rules of the default connection, each with when it last ran.
@@ -61,12 +64,25 @@ pub(crate) async fn manager() -> Result<Inject<Manager>> {
 
 impl Manager {
     /// The manager of the connections in `config`, with what the application registered on
-    /// `duck`.
-    pub(crate) fn new(config: DuckDbConfig, base_path: PathBuf, shutdown_timeout: Duration, duck: &DuckDb) -> Self {
+    /// `duck`. When `duck` refreshes DuckDB for tests, the default connection lives in memory.
+    pub(crate) fn new(
+        mut config: DuckDbConfig,
+        base_path: PathBuf,
+        shutdown_timeout: Duration,
+        listeners: Listeners,
+        duck: &DuckDb,
+    ) -> Self {
+        if duck.refresh
+            && let Some(connection) = config.connections.get_mut(&config.default)
+        {
+            connection.storage = Storage::Memory;
+        }
+
         Self {
             config,
             base_path,
             shutdown_timeout,
+            listeners,
             migrations: duck.migrations.clone(),
             retention: Mutex::new(duck.retention.iter().map(|rule| (rule.clone(), None)).collect()),
             compaction: duck.compaction,
@@ -166,19 +182,8 @@ impl Manager {
         Ok(Arc::clone(database))
     }
 
-    /// Sets up a database that just opened: attaches the application's database when the
-    /// connection says so, and runs the default connection's pending migrations.
+    /// Sets up a database that just opened: runs the default connection's pending migrations.
     async fn set_up(&self, name: &str, database: &Arc<Database>) -> Result<()> {
-        #[cfg(feature = "app-database")]
-        if self.connection_config(name)?.attach_app_database {
-            let extensions = self.connection_config(name)?.extensions.clone();
-            let app = crate::attach::AppDatabase::from_config()?;
-            database
-                .run(Lane::Writer, move |connection| {
-                    crate::attach::attach(connection, &app, &extensions, AccessMode::ReadOnly)
-                })
-                .await?;
-        }
         if name != self.default_connection() || self.migrations.is_empty() {
             return Ok(());
         }
@@ -266,15 +271,37 @@ impl Manager {
         &self.migrations
     }
 
-    /// Opens the database of the connection `name`.
+    /// Opens the database of the connection `name`, with the application's database attached
+    /// when the connection says so.
     async fn open(&self, name: &str) -> Result<Arc<Database>> {
         let config = self.connection_config(name)?.clone();
-        let path = self.file(name)?;
-        let extensions = self.extension_directory();
+        let opening = Opening {
+            name: name.to_owned(),
+            path: self.file(name)?,
+            extensions: self.extension_directory(),
+            allowed_directories: self.allowed_directories()?,
+            listeners: self.listeners.clone(),
+            prepare: open_preparation(&config)?,
+            config,
+        };
 
-        blocking(move || Database::open(&config, path.as_deref(), extensions.as_deref()))
-            .await
-            .map(Arc::new)
+        blocking(move || Database::open(opening)).await.map(Arc::new)
+    }
+
+    /// The absolute directories DuckDB may reach files in.
+    fn allowed_directories(&self) -> Result<Vec<PathBuf>> {
+        self.config
+            .allowed_directories
+            .iter()
+            .map(|directory| {
+                std::path::absolute(self.base_path.join(directory)).map_err(|error| {
+                    Error::Query(format!(
+                        "the directory {} can't be resolved: {error}",
+                        directory.display()
+                    ))
+                })
+            })
+            .collect()
     }
 
     /// Closes a database that isn't in its cell; a failure is logged.
@@ -323,6 +350,11 @@ impl Manager {
     /// Forgets that the connection `name` failed to open; `true` when it had.
     pub(crate) fn recovered(&self, name: &str) -> bool {
         lock(&self.failures).remove(name).is_some()
+    }
+
+    /// Whether the application registered retention rules.
+    pub(crate) fn has_retention(&self) -> bool {
+        !lock(&self.retention).is_empty()
     }
 
     /// The retention rules due now, marked as run.
@@ -413,8 +445,29 @@ impl Manager {
     }
 }
 
-/// What sets up the database that copies a file for a compaction.
-type Preparation = Box<dyn FnOnce(&duckdb::Connection) -> Result<()> + Send>;
+/// Attaches the application's database to a database that just opened, when its connection
+/// attaches it, with the extension it loaded.
+#[cfg(feature = "app-database")]
+fn open_preparation(config: &ConnectionConfig) -> Result<Preparation> {
+    if !config.attach_app_database {
+        return Ok(Box::new(|_| Ok(())));
+    }
+    let app = crate::attach::AppDatabase::from_config()?;
+    let extensions = config.extensions.clone();
+
+    Ok(Box::new(move |connection| {
+        crate::attach::attach(connection, &app, &extensions, AccessMode::ReadOnly)
+    }))
+}
+
+#[cfg(not(feature = "app-database"))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the same shape as with the `app-database` feature"
+)]
+fn open_preparation(_: &ConnectionConfig) -> Result<Preparation> {
+    Ok(Box::new(|_| Ok(())))
+}
 
 /// Attaches the application's database to the database that copies the file, when the
 /// connection attaches it, so views that read from it can be copied.

@@ -25,6 +25,7 @@ pub(crate) const DEFAULT_CONNECTION: &str = "default";
 /// | `DUCKDB_HEAVY_READERS` | `2` | threads that run [`heavy`](crate::Query::heavy) reads |
 /// | `DUCKDB_THREADS` | DuckDB's own (one per core) | threads DuckDB may use for one query |
 /// | `DUCKDB_MEMORY_LIMIT` | DuckDB's own (80% of RAM) | most memory DuckDB may use, such as `4GB` or `512MB` |
+/// | `DUCKDB_MAX_TEMP_DIRECTORY_SIZE` | DuckDB's own (90% of the free disk) | most disk DuckDB may use for what doesn't fit in memory, such as `20GB` |
 /// | `DUCKDB_QUERY_TIMEOUT` | none | longest a query may wait and run, in whole seconds |
 /// | `DUCKDB_FLUSH_EVERY` | `1` | longest an [`append`](crate::append)ed row waits before it's written, in whole seconds |
 /// | `DUCKDB_FLUSH_ROWS` | `10000` | appended rows that are written at once, without waiting for `DUCKDB_FLUSH_EVERY` |
@@ -32,18 +33,20 @@ pub(crate) const DEFAULT_CONNECTION: &str = "default";
 /// | `DUCKDB_EXTENSIONS` | none | [`Extension`]s to load, separated by commas, such as `postgres,icu` |
 /// | `DUCKDB_EXTENSION_DIRECTORY` | DuckDB's own (`~/.duckdb/extensions`) | where extensions are installed and loaded from, relative to the application's root |
 /// | `DUCKDB_ATTACH_APP_DATABASE` | `false` | attaches the application's own database as `app` when the file opens, with the `postgres`, `sqlite` or `mysql` feature |
+/// | `DUCKDB_EXTERNAL_ACCESS` | `false` | lets SQL reach files outside the [allowed directories](DuckDbConfig::allow_directory), and other databases and URLs |
+/// | `DUCKDB_LOCK_CONFIGURATION` | `true` | stops SQL from changing DuckDB's settings with `SET` |
 ///
 /// Add more connections in `with_config`:
 ///
 /// ```no_run
 /// # use laravel::Application;
-/// use laravel_duckdb::{ConnectionConfig, DuckDbConfig, MemoryLimit};
+/// use laravel_duckdb::{ByteSize, ConnectionConfig, DuckDbConfig};
 ///
 /// # let _ =
 /// Application::configure().with_config(|config, _| {
 ///     config.section_mut::<DuckDbConfig>().add_connection(
 ///         "archive",
-///         ConnectionConfig::file("storage/app/archive.duckdb").memory_limit(MemoryLimit::gigabytes(1)),
+///         ConnectionConfig::file("storage/app/archive.duckdb").memory_limit(ByteSize::gigabytes(1)),
 ///     );
 /// })
 /// # ;
@@ -57,8 +60,8 @@ pub struct DuckDbConfig {
     /// Where DuckDB installs and finds its extensions, relative to the application's root unless
     /// absolute; `None` leaves DuckDB's own, `~/.duckdb/extensions`.
     pub extension_directory: Option<PathBuf>,
-    /// The directories [`export`](crate::export) may write into, relative to the application's
-    /// root unless absolute.
+    /// The directories DuckDB may read and write files in, and [`export`](crate::export) may
+    /// write into, relative to the application's root unless absolute.
     pub allowed_directories: Vec<PathBuf>,
 }
 
@@ -68,7 +71,7 @@ impl Default for DuckDbConfig {
             default: DEFAULT_CONNECTION.to_owned(),
             connections: BTreeMap::new(),
             extension_directory: None,
-            allowed_directories: vec![PathBuf::from("storage/app/exports")],
+            allowed_directories: vec![PathBuf::from("storage/app/exports"), PathBuf::from("storage/archive")],
         };
         config.add_connection(DEFAULT_CONNECTION, ConnectionConfig::default());
 
@@ -98,8 +101,12 @@ impl DuckDbConfig {
         self
     }
 
-    /// Lets [`export`](crate::export) write into `directory` and the directories below it. The
-    /// default is `storage/app/exports`.
+    /// Lets DuckDB read and write files in `directory` and the directories below it, such as
+    /// with `read_parquet`, and [`export`](crate::export) write into it. `storage/app/exports` and
+    /// `storage/archive` are allowed by default.
+    ///
+    /// A connection with [`allow_external_access`](ConnectionConfig::allow_external_access)
+    /// reaches every file, but its exports still go only into these directories.
     pub fn allow_directory(&mut self, directory: impl Into<PathBuf>) -> &mut Self {
         self.allowed_directories.push(directory.into());
 
@@ -130,7 +137,10 @@ pub struct ConnectionConfig {
     /// Threads DuckDB may use for one query; `None` leaves DuckDB's own choice.
     pub threads: Option<NonZeroUsize>,
     /// Most memory DuckDB may use; `None` leaves DuckDB's own limit.
-    pub memory_limit: Option<MemoryLimit>,
+    pub memory_limit: Option<ByteSize>,
+    /// Most disk DuckDB may use for the work that doesn't fit in memory, in a directory next to
+    /// the file; `None` leaves DuckDB's own limit, 90% of the free disk.
+    pub max_temp_directory_size: Option<ByteSize>,
     /// Longest a query may wait and run before it's cancelled; `None` for no limit.
     pub query_timeout: Option<Duration>,
     /// Longest an [`append`](crate::append)ed row waits in memory before it's written. Zero
@@ -148,6 +158,12 @@ pub struct ConnectionConfig {
     /// [`attach_app_database`](crate::attach_app_database) does.
     #[cfg(feature = "app-database")]
     pub attach_app_database: bool,
+    /// Whether SQL may reach files outside [`DuckDbConfig::allowed_directories`], and other
+    /// databases and URLs. Off, DuckDB refuses them once the database is open.
+    pub external_access: bool,
+    /// Whether DuckDB's settings are locked once the database is open, so SQL can't change them
+    /// with `SET`.
+    pub lock_configuration: bool,
 }
 
 impl Default for ConnectionConfig {
@@ -178,6 +194,7 @@ impl ConnectionConfig {
             heavy_readers: NonZeroUsize::MIN.saturating_add(1),
             threads: None,
             memory_limit: None,
+            max_temp_directory_size: None,
             query_timeout: None,
             flush_every: Duration::from_secs(1),
             flush_rows: NonZeroUsize::MIN.saturating_add(9_999),
@@ -185,6 +202,8 @@ impl ConnectionConfig {
             extensions: BTreeSet::new(),
             #[cfg(feature = "app-database")]
             attach_app_database: false,
+            external_access: false,
+            lock_configuration: true,
         }
     }
 
@@ -201,6 +220,7 @@ impl ConnectionConfig {
             heavy_readers: env.get("DUCKDB_HEAVY_READERS").unwrap_or(defaults.heavy_readers),
             threads: env.get("DUCKDB_THREADS"),
             memory_limit: env.get("DUCKDB_MEMORY_LIMIT"),
+            max_temp_directory_size: env.get("DUCKDB_MAX_TEMP_DIRECTORY_SIZE"),
             query_timeout,
             flush_every: flush_every.unwrap_or(defaults.flush_every),
             flush_rows: env.get("DUCKDB_FLUSH_ROWS").unwrap_or(defaults.flush_rows),
@@ -212,6 +232,10 @@ impl ConnectionConfig {
             attach_app_database: env
                 .get("DUCKDB_ATTACH_APP_DATABASE")
                 .unwrap_or(defaults.attach_app_database),
+            external_access: env.get("DUCKDB_EXTERNAL_ACCESS").unwrap_or(defaults.external_access),
+            lock_configuration: env
+                .get("DUCKDB_LOCK_CONFIGURATION")
+                .unwrap_or(defaults.lock_configuration),
         }
     }
 
@@ -249,8 +273,17 @@ impl ConnectionConfig {
 
     /// Caps the memory DuckDB may use.
     #[must_use]
-    pub const fn memory_limit(mut self, limit: MemoryLimit) -> Self {
+    pub const fn memory_limit(mut self, limit: ByteSize) -> Self {
         self.memory_limit = Some(limit);
+
+        self
+    }
+
+    /// Caps the disk DuckDB may use for the work that doesn't fit in memory, such as a large
+    /// sort. A query that needs more fails.
+    #[must_use]
+    pub const fn max_temp_directory_size(mut self, size: ByteSize) -> Self {
+        self.max_temp_directory_size = Some(size);
 
         self
     }
@@ -306,6 +339,25 @@ impl ConnectionConfig {
     #[must_use]
     pub const fn attach_app_database(mut self) -> Self {
         self.attach_app_database = true;
+
+        self
+    }
+
+    /// Lets SQL reach every file, other databases and URLs, as DuckDB does by itself. Without
+    /// it, SQL reaches only the files in [`DuckDbConfig::allowed_directories`], and nothing
+    /// outside once the database is open.
+    #[must_use]
+    pub const fn allow_external_access(mut self) -> Self {
+        self.external_access = true;
+
+        self
+    }
+
+    /// Lets SQL change DuckDB's settings with `SET`, such as `SET threads = 2`. Without it, the
+    /// settings are locked once the database is open, except `schema` and `search_path`.
+    #[must_use]
+    pub const fn unlock_configuration(mut self) -> Self {
+        self.lock_configuration = false;
 
         self
     }
@@ -368,11 +420,11 @@ impl AccessMode {
     }
 }
 
-/// The most memory DuckDB may use, in bytes.
+/// An amount of memory or disk, in bytes, such as [`ConnectionConfig::memory_limit`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct MemoryLimit(u64);
+pub struct ByteSize(u64);
 
-impl MemoryLimit {
+impl ByteSize {
     /// `bytes` bytes.
     #[must_use]
     pub const fn bytes(bytes: u64) -> Self {
@@ -398,7 +450,7 @@ impl MemoryLimit {
     }
 }
 
-impl fmt::Display for MemoryLimit {
+impl fmt::Display for ByteSize {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}B", self.0)
     }
@@ -406,7 +458,7 @@ impl fmt::Display for MemoryLimit {
 
 /// Reads `4GB`, `512MB`, `64KB`, `100B` or a plain number of bytes; `GiB`, `MiB` and `KiB` count
 /// in powers of 1024.
-impl FromStr for MemoryLimit {
+impl FromStr for ByteSize {
     type Err = String;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
@@ -415,7 +467,7 @@ impl FromStr for MemoryLimit {
         let (number, unit) = value.split_at(split);
         let number: u64 = number
             .parse()
-            .map_err(|_| format!("`{value}` isn't an amount of memory such as `4GB` or `512MB`"))?;
+            .map_err(|_| format!("`{value}` isn't a size such as `4GB` or `512MB`"))?;
         let factor: u64 = match unit.trim().to_ascii_uppercase().as_str() {
             "" | "B" => 1,
             "KB" => 1_000,
@@ -426,13 +478,13 @@ impl FromStr for MemoryLimit {
             "MIB" => 1 << 20,
             "GIB" => 1 << 30,
             "TIB" => 1 << 40,
-            _ => return Err(format!("`{unit}` isn't a unit of memory; use B, KB, MB, GB or TB")),
+            _ => return Err(format!("`{unit}` isn't a unit of size; use B, KB, MB, GB or TB")),
         };
 
         number
             .checked_mul(factor)
             .map(Self)
-            .ok_or_else(|| format!("`{value}` is more memory than can be counted"))
+            .ok_or_else(|| format!("`{value}` is more than can be counted"))
     }
 }
 
@@ -441,14 +493,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn memory_limits_read_decimal_and_binary_units() {
-        assert_eq!("4GB".parse(), Ok(MemoryLimit::gigabytes(4)));
-        assert_eq!("512 mb".parse(), Ok(MemoryLimit::megabytes(512)));
-        assert_eq!("2GiB".parse(), Ok(MemoryLimit::bytes(2 << 30)));
-        assert_eq!("1000".parse(), Ok(MemoryLimit::bytes(1000)));
-        assert!("lots".parse::<MemoryLimit>().is_err());
-        assert!("4 parsecs".parse::<MemoryLimit>().is_err());
-        assert_eq!(MemoryLimit::megabytes(3).to_string(), "3000000B");
+    fn sizes_read_decimal_and_binary_units() {
+        assert_eq!("4GB".parse(), Ok(ByteSize::gigabytes(4)));
+        assert_eq!("512 mb".parse(), Ok(ByteSize::megabytes(512)));
+        assert_eq!("2GiB".parse(), Ok(ByteSize::bytes(2 << 30)));
+        assert_eq!("1000".parse(), Ok(ByteSize::bytes(1000)));
+        assert!("lots".parse::<ByteSize>().is_err());
+        assert!("4 parsecs".parse::<ByteSize>().is_err());
+        assert_eq!(ByteSize::megabytes(3).to_string(), "3000000B");
     }
 
     #[test]
@@ -463,6 +515,9 @@ mod tests {
             ("DUCKDB_FLUSH_EVERY", "5"),
             ("DUCKDB_FLUSH_ROWS", "500"),
             ("DUCKDB_QUEUE_ROWS", "2000"),
+            ("DUCKDB_MAX_TEMP_DIRECTORY_SIZE", "20GB"),
+            ("DUCKDB_EXTERNAL_ACCESS", "true"),
+            ("DUCKDB_LOCK_CONFIGURATION", "false"),
         ]);
         let config = DuckDbConfig::from_env(&env);
         let connection = &config.connections[DEFAULT_CONNECTION];
@@ -472,11 +527,27 @@ mod tests {
         assert_eq!(connection.readers.get(), 8);
         assert_eq!(connection.heavy_readers.get(), 3);
         assert_eq!(connection.threads.map(NonZeroUsize::get), Some(2));
-        assert_eq!(connection.memory_limit, Some(MemoryLimit::gigabytes(1)));
+        assert_eq!(connection.memory_limit, Some(ByteSize::gigabytes(1)));
         assert_eq!(connection.query_timeout, Some(Duration::from_secs(30)));
         assert_eq!(connection.flush_every, Duration::from_secs(5));
         assert_eq!(connection.flush_rows.get(), 500);
         assert_eq!(connection.queue_rows.get(), 2000);
+        assert_eq!(connection.max_temp_directory_size, Some(ByteSize::gigabytes(20)));
+        assert!(connection.external_access);
+        assert!(!connection.lock_configuration);
+    }
+
+    #[test]
+    fn connections_are_closed_to_the_outside_by_default() {
+        let connection = ConnectionConfig::memory();
+        let config = DuckDbConfig::default();
+
+        assert!(!connection.external_access);
+        assert!(connection.lock_configuration);
+        assert_eq!(
+            config.allowed_directories,
+            [PathBuf::from("storage/app/exports"), PathBuf::from("storage/archive")]
+        );
     }
 
     #[test]

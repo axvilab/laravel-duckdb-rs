@@ -68,7 +68,7 @@ async fn app_orders() -> duck::Result<Option<i64>> {
 async fn the_app_database_attaches_read_only_and_joins_duckdb_tables() {
     let root = tempfile::tempdir().unwrap();
     sqlite_orders(root.path());
-    let app = app(root.path(), []);
+    let app = app(root.path(), [("DUCKDB_EXTERNAL_ACCESS", "true")]);
 
     let (first, second, joined, write) = app
         .scope(async || {
@@ -101,9 +101,26 @@ async fn the_app_database_can_attach_as_duckdb_opens() {
     sqlite_orders(root.path());
     let app = app(root.path(), [("DUCKDB_ATTACH_APP_DATABASE", "true")]);
 
-    let orders = app.scope(app_orders).await;
+    let (orders, again) = app
+        .scope(async || (app_orders().await, duck::attach_app_database().await))
+        .await;
 
     assert_eq!(orders, Ok(Some(4)));
+    assert_eq!(again, Ok(()), "attaching what's attached does nothing");
+}
+
+#[laravel::test]
+async fn without_external_access_the_app_database_attaches_only_as_duckdb_opens() {
+    let root = tempfile::tempdir().unwrap();
+    sqlite_orders(root.path());
+    let app = app(root.path(), []);
+
+    let attached = app.scope(duck::attach_app_database).await;
+
+    let Err(Error::AppDatabase(message)) = attached else {
+        panic!("expected the hint, got {attached:?}");
+    };
+    assert!(message.contains("DUCKDB_ATTACH_APP_DATABASE=true"), "{message}");
 }
 
 #[laravel::test]
@@ -163,7 +180,7 @@ async fn compaction_keeps_views_that_read_the_app_database() {
 async fn archive_dry_run_counts_and_moves_nothing() {
     let root = tempfile::tempdir().unwrap();
     sqlite_orders(root.path());
-    let app = app(root.path(), []);
+    let app = app(root.path(), [("DUCKDB_ATTACH_APP_DATABASE", "true")]);
 
     let result = app.command("duckdb:archive orders --older-than 180d --dry-run").await;
 
@@ -171,12 +188,7 @@ async fn archive_dry_run_counts_and_moves_nothing() {
         "3 rows of `orders` older than 2026-06-21T12:00:00Z would move to storage/archive/orders.",
     );
     assert!(!root.path().join("storage/archive").exists());
-    let orders = app
-        .scope(async || {
-            duck::attach_app_database().await?;
-            app_orders().await
-        })
-        .await;
+    let orders = app.scope(app_orders).await;
     assert_eq!(orders, Ok(Some(4)));
 }
 
@@ -184,7 +196,7 @@ async fn archive_dry_run_counts_and_moves_nothing() {
 async fn archive_moves_old_rows_into_parquet_files_by_month() {
     let root = tempfile::tempdir().unwrap();
     sqlite_orders(root.path());
-    let app = app(root.path(), []);
+    let app = app(root.path(), [("DUCKDB_ATTACH_APP_DATABASE", "true")]);
 
     let result = app.command("duckdb:archive orders --older-than 6months").await;
     let again = app.command("duckdb:archive orders --older-than 6months").await;
@@ -209,7 +221,6 @@ async fn archive_moves_old_rows_into_parquet_files_by_month() {
                 )
             })
             .collect::<Vec<_>>();
-            duck::attach_app_database().await.unwrap();
             (archived, app_orders().await)
         })
         .await;
@@ -303,6 +314,7 @@ async fn the_app_database_attaches_from_postgres_and_archives() {
         root.path(),
         [
             ("DUCKDB_EXTENSIONS", "postgres"),
+            ("DUCKDB_ATTACH_APP_DATABASE", "true"),
             ("DB_CONNECTION", "pgsql"),
             ("DATABASE_URL", url.as_str()),
         ],
@@ -310,7 +322,6 @@ async fn the_app_database_attaches_from_postgres_and_archives() {
 
     let (total, databases) = app
         .scope(async || {
-            duck::attach_app_database().await.unwrap();
             let total = duck::query!("SELECT sum(total) FROM app.duckdb_test_orders")
                 .scalar::<i64>()
                 .await;
@@ -351,10 +362,14 @@ async fn a_wrong_postgres_password_is_not_in_the_error() {
     let root = tempfile::tempdir().unwrap();
     let app = app(
         root.path(),
-        [("DUCKDB_EXTENSIONS", "postgres"), ("DATABASE_URL", wrong.as_str())],
+        [
+            ("DUCKDB_EXTENSIONS", "postgres"),
+            ("DUCKDB_ATTACH_APP_DATABASE", "true"),
+            ("DATABASE_URL", wrong.as_str()),
+        ],
     );
 
-    let attached = app.scope(duck::attach_app_database).await;
+    let attached = app.scope(app_orders).await;
 
     let Err(Error::Query(message)) = attached else {
         panic!("expected DuckDB's error, got {attached:?}");
