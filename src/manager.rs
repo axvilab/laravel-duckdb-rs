@@ -17,8 +17,10 @@ use crate::function::Function;
 use crate::job::lock;
 use crate::maintenance::{self, Compacted, Retention};
 use crate::migrations::{Migrations, Ran, drop_all, migrate, ran};
+use crate::search::SearchIndex;
 use crate::trace::Listeners;
-use crate::{AccessMode, DuckDbConfig, Error, Result};
+use crate::transaction::joined;
+use crate::{AccessMode, DuckDbConfig, Error, Extension, Result};
 
 tokio::task_local! {
     /// The connection whose database the current task sets up as it opens, such as by running
@@ -42,6 +44,9 @@ pub(crate) struct Manager {
     retention: Mutex<Vec<(Retention, Option<Instant>)>>,
     /// How often the server compacts the default connection's file.
     compaction: Option<Duration>,
+    /// The search indexes of the default connection, each with when it was last rebuilt, or
+    /// when the manager was made.
+    search_indexes: Mutex<Vec<(SearchIndex, Instant)>>,
     /// When the manager was made: the last compaction, when the file system can't tell.
     started: SystemTime,
     databases: Mutex<BTreeMap<String, Arc<OnceCell<Arc<Database>>>>>,
@@ -90,6 +95,12 @@ impl Manager {
             functions: duck.functions.clone(),
             retention: Mutex::new(duck.retention.iter().map(|rule| (rule.clone(), None)).collect()),
             compaction: duck.compaction,
+            search_indexes: Mutex::new(
+                duck.search_indexes
+                    .iter()
+                    .map(|index| (index.clone(), Instant::now()))
+                    .collect(),
+            ),
             started: SystemTime::now(),
             databases: Mutex::new(BTreeMap::new()),
             closed: AtomicBool::new(false),
@@ -186,15 +197,96 @@ impl Manager {
         Ok(Arc::clone(database))
     }
 
-    /// Sets up a database that just opened: runs the default connection's pending migrations.
+    /// Sets up a database that just opened: runs the default connection's pending migrations,
+    /// then builds its search indexes that aren't there as registered.
     async fn set_up(&self, name: &str, database: &Arc<Database>) -> Result<()> {
-        if name != self.default_connection() || self.migrations.is_empty() {
+        if name != self.default_connection() {
             return Ok(());
         }
-        migrate(database, name, &self.migrations, |migration| {
-            tracing::info!(migration, "running the DuckDB migration");
-        })
-        .await?;
+        if !self.migrations.is_empty() {
+            migrate(database, name, &self.migrations, |migration| {
+                tracing::info!(migration, "running the DuckDB migration");
+            })
+            .await?;
+        }
+
+        self.ensure_search_indexes(database).await
+    }
+
+    /// Builds each search index of the default connection that's missing, defined otherwise or
+    /// without its triggers, on the writer. The connection must load `fts`.
+    async fn ensure_search_indexes(&self, database: &Arc<Database>) -> Result<()> {
+        let indexes: Vec<SearchIndex> = lock(&self.search_indexes)
+            .iter()
+            .map(|(index, _)| index.clone())
+            .collect();
+        if indexes.is_empty() {
+            return Ok(());
+        }
+        let config = self.connection_config(self.default_connection())?;
+        if !config.extensions.contains(&Extension::Fts) {
+            return Err(Error::ExtensionNotEnabled(Extension::Fts));
+        }
+
+        database
+            .run(Lane::Writer, move |connection| {
+                for index in &indexes {
+                    if index.ensure(connection)? {
+                        let table = index.table_name();
+                        tracing::info!(table, "DuckDB built the search index of `{table}`");
+                    }
+                }
+                Ok(())
+            })
+            .await
+    }
+
+    /// The search index registered for `table`.
+    pub(crate) fn search_index(&self, table: &str) -> Result<SearchIndex> {
+        lock(&self.search_indexes)
+            .iter()
+            .find(|(index, _)| index.table_name() == table)
+            .map(|(index, _)| index.clone())
+            .ok_or_else(|| Error::UnknownSearchIndex(table.to_owned()))
+    }
+
+    /// The tables of every registered search index.
+    pub(crate) fn search_tables(&self) -> Vec<String> {
+        lock(&self.search_indexes)
+            .iter()
+            .map(|(index, _)| index.table_name().to_owned())
+            .collect()
+    }
+
+    /// The tables whose search index is due for its `rebuild_every`.
+    pub(crate) fn due_search_rebuilds(&self) -> Vec<String> {
+        lock(&self.search_indexes)
+            .iter()
+            .filter(|(index, rebuilt)| index.rebuild_interval().is_some_and(|every| rebuilt.elapsed() >= every))
+            .map(|(index, _)| index.table_name().to_owned())
+            .collect()
+    }
+
+    /// Builds the search index of `table` again, on the writer of the default connection.
+    pub(crate) async fn rebuild_search_index(&self, table: &str) -> Result<()> {
+        let index = self.search_index(table)?;
+        let database = self.database(self.default_connection()).await?;
+        if joined(&database).is_some() {
+            return Err(Error::Query(
+                "a search index can't be rebuilt inside a transaction on the same connection: the transaction holds \
+                 the writer until it ends"
+                    .to_owned(),
+            ));
+        }
+        database
+            .run(Lane::Writer, move |connection| index.build(connection))
+            .await?;
+        if let Some((_, rebuilt)) = lock(&self.search_indexes)
+            .iter_mut()
+            .find(|(index, _)| index.table_name() == table)
+        {
+            *rebuilt = Instant::now();
+        }
 
         Ok(())
     }
@@ -207,14 +299,17 @@ impl Manager {
         let database = self
             .database_with(name, async |database| {
                 ran = Some(migrate(database, name, &self.migrations, &mut starting).await?);
-                Ok(())
+                self.ensure_search_indexes(database).await
             })
             .await?;
         if let Some(ran) = ran {
             return Ok(ran);
         }
 
-        migrate(&database, name, &self.migrations, starting).await
+        let ran = migrate(&database, name, &self.migrations, starting).await?;
+        self.ensure_search_indexes(&database).await?;
+
+        Ok(ran)
     }
 
     /// Drops everything in the default connection's database and runs every migration, as
@@ -226,7 +321,7 @@ impl Manager {
             .database_with(name, async |database| {
                 drop_all(database).await?;
                 ran = Some(migrate(database, name, &self.migrations, &mut starting).await?);
-                Ok(())
+                self.ensure_search_indexes(database).await
             })
             .await?;
         if let Some(ran) = ran {
@@ -234,7 +329,10 @@ impl Manager {
         }
 
         drop_all(&database).await?;
-        migrate(&database, name, &self.migrations, starting).await
+        let ran = migrate(&database, name, &self.migrations, starting).await?;
+        self.ensure_search_indexes(&database).await?;
+
+        Ok(ran)
     }
 
     /// The migrations recorded on the default connection, as [`Self::inspect`] reads them.

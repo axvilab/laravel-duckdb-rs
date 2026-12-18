@@ -15,7 +15,7 @@ In `Cargo.toml`:
 
 ```toml
 [dependencies]
-laravel-duckdb = "0.2"
+laravel-duckdb = "0.3"
 ```
 
 DuckDB is C++, compiled from source into your binary. The first build takes several minutes, and

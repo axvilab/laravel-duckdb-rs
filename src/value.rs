@@ -42,7 +42,8 @@ impl Param {
 ///
 /// Integers, floats, `bool`, strings, bytes, `jiff` timestamps, dates, times and date-times,
 /// `jiff::Span`, `jiff::SignedDuration` and `std::time::Duration` (as an `INTERVAL`),
-/// `uuid::Uuid`, `serde_json::Value`, [`Json`], and `Option` of each implement it. A type of your
+/// `uuid::Uuid`, `serde_json::Value`, [`Json`], `Vec<f32>`, `[f32]` and `[f32; N]` (as a
+/// `FLOAT[n]` array), and `Option` of each implement it. A type of your
 /// own encodes as one of those:
 ///
 /// ```
@@ -109,6 +110,35 @@ impl Encode for str {
 impl Encode for [u8] {
     fn encode(&self) -> Param {
         Param::value(self.to_vec())
+    }
+}
+
+/// A vector of floats binds as a DuckDB `FLOAT[n]` array of its length, such as an embedding for
+/// a `FLOAT[384]` column or for `array_cosine_distance`. An empty one is an error: a DuckDB array
+/// has at least one element.
+impl Encode for [f32] {
+    fn encode(&self) -> Param {
+        if self.is_empty() {
+            return Param(Encoded::Invalid(
+                "an empty vector can't bind: a DuckDB FLOAT array has at least one element".to_owned(),
+            ));
+        }
+
+        Param::value(Value::Array(self.iter().copied().map(Value::Float).collect()))
+    }
+}
+
+/// Binds as a `FLOAT[n]` array, as `[f32]` does.
+impl Encode for Vec<f32> {
+    fn encode(&self) -> Param {
+        self.as_slice().encode()
+    }
+}
+
+/// Binds as a `FLOAT[N]` array, as `[f32]` does.
+impl<const N: usize> Encode for [f32; N] {
+    fn encode(&self) -> Param {
+        self.as_slice().encode()
     }
 }
 
@@ -228,7 +258,8 @@ pub struct Json<T>(pub T);
 ///
 /// Integers, floats, `bool`, `String`, `Vec<u8>`, `jiff` timestamps, dates, times and
 /// date-times, `jiff::Span` and `jiff::SignedDuration` (from an `INTERVAL`), `uuid::Uuid`,
-/// `serde_json::Value`, [`Json`], and `Option` of each implement it. Integers convert between
+/// `serde_json::Value`, [`Json`], `Vec<f32>` and `[f32; N]` (from a `FLOAT[N]` array), and
+/// `Option` of each implement it. Integers convert between
 /// widths only when the value fits. A type of your own reads as one of those:
 ///
 /// ```
@@ -355,6 +386,45 @@ impl Decode for Vec<u8> {
             Value::Blob(bytes) => Ok(bytes.clone()),
             other => Err(mismatch(other, "Vec<u8>")),
         }
+    }
+}
+
+/// A `FLOAT[N]` array or a `FLOAT[]` list reads as its floats, such as an embedding; a `DOUBLE`
+/// one rounds each to the nearest `f32`. A NULL element is an error.
+impl Decode for Vec<f32> {
+    fn decode(row: &Row, index: usize) -> Result<Self> {
+        let value = row.raw(index)?;
+        let (Value::Array(items) | Value::List(items)) = value else {
+            return Err(mismatch(value, "Vec<f32>"));
+        };
+
+        items.iter().map(float).collect()
+    }
+}
+
+/// A `FLOAT[N]` array of exactly `N` elements reads as an array, as `Vec<f32>` does.
+impl<const N: usize> Decode for [f32; N] {
+    fn decode(row: &Row, index: usize) -> Result<Self> {
+        let floats = Vec::<f32>::decode(row, index)?;
+        let length = floats.len();
+
+        floats
+            .try_into()
+            .map_err(|_| Error::decode("", format!("the array has {length} elements, not {N}")))
+    }
+}
+
+/// One element of a float array.
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "a DOUBLE element read as f32 rounds to the nearest f32"
+)]
+fn float(item: &Value) -> Result<f32> {
+    match item {
+        Value::Float(number) => Ok(*number),
+        Value::Double(number) => Ok(*number as f32),
+        Value::Null => Err(Error::decode("", "the array has a NULL element")),
+        other => Err(mismatch(other, "f32")),
     }
 }
 
@@ -520,7 +590,8 @@ impl fmt::Display for Kind<'_> {
             Value::Date32(_) => "a DATE",
             Value::Time64(..) => "a TIME",
             Value::Interval { .. } => "an INTERVAL",
-            Value::List(_) | Value::Array(_) => "a LIST",
+            Value::List(_) => "a LIST",
+            Value::Array(_) => "an ARRAY",
             Value::Struct(_) => "a STRUCT",
             Value::Map(_) => "a MAP",
             value if integer(value).is_some() => "an integer",

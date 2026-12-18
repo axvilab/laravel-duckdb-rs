@@ -13,18 +13,10 @@ use laravel_duckdb::{self as duck, Error, Extension, RegistersDuckDb};
 
 const POSTGRES_URL: &str = "LARAVEL_DUCKDB_TEST_POSTGRES_URL";
 
-/// Installs an extension into DuckDB's own directory, as `duckdb:extensions:install` does.
-fn install(extension: &str) {
-    duckdb::Connection::open_in_memory()
-        .unwrap()
-        .execute_batch(&format!("INSTALL {extension}"))
-        .unwrap();
-}
-
 /// Makes `app.sqlite` in `root` with an `orders` table, its times written as Laravel Rust
 /// writes them into SQLite.
 fn sqlite_orders(root: &Path) {
-    install("sqlite");
+    common::install("sqlite");
     let connection = duckdb::Connection::open_in_memory().unwrap();
     connection
         .execute_batch(&format!(
@@ -296,7 +288,7 @@ async fn the_app_database_attaches_from_postgres_and_archives() {
     let Some(url) = postgres_url() else {
         return;
     };
-    install("postgres");
+    common::install("postgres");
     let root = tempfile::tempdir().unwrap();
     let setup = duckdb::Connection::open_in_memory().unwrap();
     setup
@@ -356,7 +348,7 @@ async fn a_wrong_postgres_password_is_not_in_the_error() {
     let Some(url) = postgres_url() else {
         return;
     };
-    install("postgres");
+    common::install("postgres");
     let mut wrong = url::Url::parse(&url).unwrap();
     wrong.set_password(Some("wr0ng-Pa55")).unwrap();
     let root = tempfile::tempdir().unwrap();

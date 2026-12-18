@@ -4,6 +4,28 @@ All notable changes to this package are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the package follows
 [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] - 2026-12-19
+
+### Added
+
+- `Extension::Fts` and `Extension::Vss` (`fts` and `vss` in `DUCKDB_EXTENSIONS`), installed by
+  `duckdb:extensions:install`.
+- `duck.search_index(SearchIndex::table("posts").columns(["title", "body"]))`: DuckDB's
+  full-text index on a table of the default connection, built as the database opens when it's
+  missing, its settings changed or its triggers are gone (as after a compaction), and kept
+  current by DuckDB on inserts, appends and deletes. `SearchIndexTable::id`, and on
+  `SearchIndex`: `stemmer(Stemmer)`, `stopwords(Stopwords)`, `ignore`, `keep_accents`,
+  `keep_case`, `manual_refresh` and `rebuild_every`.
+- `duck::search(table, text)`, which returns the matching rows with their BM25 `score`, best
+  first, with `fields`, `all_terms`, `limit` and `heavy`.
+- `duck::rebuild_search_index(table)` and `duckdb:search:rebuild [TABLE]`, which build an index
+  again from all its rows, such as after updates.
+- `duck::Error::UnknownSearchIndex` and `duck::Error::SearchIndex`.
+- `Vec<f32>`, `[f32]` and `[f32; N]` bind as a `FLOAT[N]` array, and a `FLOAT[N]` column reads
+  as `Vec<f32>` or `[f32; N]`, for embeddings.
+- Guide pages: Full-text search and Vector search, with nearest neighbours by
+  `array_cosine_distance` and an HNSW index on a connection in memory.
+
 ## [0.2.0] - 2026-12-18
 
 ### Added

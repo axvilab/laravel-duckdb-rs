@@ -33,6 +33,8 @@ match duck::query!("SELECT count(*) FROM page_views").scalar::<i64>().await {
 | `UnknownConnection(name)` | no connection has this name | add it with `DuckDbConfig::add_connection` |
 | `ExtensionNotInstalled(Extension)` | the extension isn't installed, so the file didn't open | `duckdb:extensions:install` |
 | `ExtensionNotEnabled(Extension)` | the work needs an extension the connection doesn't load | add it to `DUCKDB_EXTENSIONS` |
+| `UnknownSearchIndex(table)` | `duck::search` or a rebuild names a table without a search index | register one with `duck.search_index(..)` |
+| `SearchIndex { table, message }` | a search index can't be built, so the file didn't open; from a rebuild, the old index stays | the message says why; see [Full-text search](../guide/search.md#errors-you-may-meet) |
 | `AppDatabase(message)` | the application's database can't be attached | the message says why |
 | `PathNotAllowed(path)` | a file outside the allowed directories | `DuckDbConfig::allow_directory` |
 | `Decode { column, message }` | a column is missing, or its value doesn't read as the type asked for | fix the query or the field's type |

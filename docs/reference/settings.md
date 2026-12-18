@@ -101,6 +101,7 @@ The builder `duck` takes:
 | `.compaction(interval)` | compacts the default connection's file in the server every `interval` |
 | `.function("slugify", slugify)` | a [Rust function](../guide/functions.md) SQL calls by name, on every connection |
 | `.volatile_function("next_number", next_number)` | the same, called for every row |
+| `.search_index(SearchIndex::table(..).columns(..))` | a [full-text index](../guide/search.md#every-setting) on a table of the default connection |
 
 Calling `.duckdb(..)` again adds to the first call. A package reaches the same builder with
 `app.duckdb()` and `DuckDbRegistrar` in its service provider. `.refresh_duckdb()` on a test

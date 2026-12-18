@@ -8,6 +8,18 @@ use laravel::foundation::ApplicationBuilder;
 use laravel::testing::prelude::*;
 use laravel_duckdb::{self as duck, ConnectionConfig, DuckDb, DuckDbConfig, Query, RegistersDuckDb};
 
+/// Installs an extension into DuckDB's own directory, as `duckdb:extensions:install` does, so the
+/// tests run on a machine that has none yet. One install at a time: tests run on threads of one
+/// process, and two downloads of the same file would race.
+pub fn install(extension: &str) {
+    static INSTALLING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one_at_a_time = INSTALLING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    duckdb::Connection::open_in_memory()
+        .unwrap()
+        .execute_batch(&format!("INSTALL {extension}"))
+        .unwrap();
+}
+
 /// A query that runs for minutes, until it's cancelled.
 pub fn slow() -> Query<'static> {
     duck::query!("SELECT sum(hash(i)) FROM range(1000000000000) t(i)")

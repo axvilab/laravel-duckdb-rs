@@ -17,6 +17,8 @@ and they're installed ahead of time with `duckdb:extensions:install`.
 | `Extension::MySql` | `mysql` | attaches MySQL and MariaDB databases |
 | `Extension::Icu` | `icu` | time zones and collations, such as for `TIMESTAMPTZ` arithmetic |
 | `Extension::Httpfs` | `httpfs` | reads and writes files over HTTP and S3 |
+| `Extension::Fts` | `fts` | full-text search: [search indexes](../guide/search.md) |
+| `Extension::Vss` | `vss` | HNSW indexes for [vector search](../guide/vectors.md#an-hnsw-index), on a connection in memory |
 
 Parquet and JSON are compiled into the binary and need nothing.
 
@@ -58,6 +60,7 @@ DUCKDB_EXTENSION_DIRECTORY=storage/duckdb/extensions
 - `duck::Error::ExtensionNotInstalled`: ``the DuckDB extension `postgres` isn't installed; install
   it with `duckdb:extensions:install` ``.
 - `duck::Error::ExtensionNotEnabled`: ``the DuckDB extension `postgres` isn't enabled; add
-  `.extension(Extension::Postgres)` to the connection, or `postgres` to `DUCKDB_EXTENSIONS` ``.
+  `.extension(Extension::Postgres)` to the connection, or `postgres` to `DUCKDB_EXTENSIONS` ``;
+  for `fts`, a search index is registered on a default connection that doesn't load it.
 - A network error from `duckdb:extensions:install`: the machine can't reach DuckDB's repository;
   install on a machine that can and copy the directory.

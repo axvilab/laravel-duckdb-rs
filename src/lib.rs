@@ -74,6 +74,14 @@
 //!
 //! [`DuckDb::function`] lets SQL call a Rust function by name, on every connection.
 //!
+//! # Search
+//!
+//! A [`SearchIndex`] is DuckDB's full-text index on a table, with the `fts` [`Extension`],
+//! built as the database opens and kept current by DuckDB on inserts, appends and deletes;
+//! [`search`] returns the rows that match a text, best first, and [`rebuild_search_index`]
+//! builds an index again after updates. A `Vec<f32>` or `[f32; N]` binds as a `FLOAT[N]`
+//! array and reads back from one, for nearest neighbours with `array_cosine_distance`.
+//!
 //! # Exports
 //!
 //! [`export`] writes a query's rows into a Parquet, CSV or JSON file inside the directories
@@ -112,6 +120,7 @@ mod manager;
 mod migrations;
 mod query;
 mod row;
+mod search;
 mod sql;
 mod trace;
 mod transaction;
@@ -133,6 +142,7 @@ pub use crate::migrations::Migrations;
 pub use crate::migrations::{Migration as __Migration, Step as __Step, StepFuture as __StepFuture};
 pub use crate::query::{Connection, Query, connection};
 pub use crate::row::{ColumnIndex, FromRow, Row};
+pub use crate::search::{Search, SearchIndex, SearchIndexTable, Stemmer, Stopwords, rebuild_search_index, search};
 pub use crate::trace::{QueryInfo, listen};
 pub use crate::transaction::{Transaction, transaction, transaction_with_attempts};
 pub use crate::value::{Decode, Encode, Json, Param};

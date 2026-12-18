@@ -14,6 +14,7 @@ use crate::database::Lane;
 use crate::function::{Function, ScalarFunction};
 use crate::maintenance::{Retention, exact, retain};
 use crate::manager::{Manager, manager};
+use crate::search::SearchIndex;
 use crate::trace::Listeners;
 use crate::{DuckDbConfig, Error, Migrations, Result, commands};
 
@@ -25,8 +26,9 @@ pub trait RegistersDuckDb {
     /// on the [`DuckDb`] builder; they run as the default connection opens.
     ///
     /// It also adds the `duckdb:migrate`, `duckdb:migrate:status`, `duckdb:migrate:fresh`,
-    /// `make:duckdb-migration`, `duckdb:status`, `duckdb:summarize`, `duckdb:compact` and
-    /// `duckdb:extensions:install` commands, and `duckdb:archive` with a database feature.
+    /// `make:duckdb-migration`, `duckdb:status`, `duckdb:summarize`, `duckdb:compact`,
+    /// `duckdb:extensions:install` and `duckdb:search:rebuild` commands, and `duckdb:archive`
+    /// with a database feature.
     ///
     /// Calling it again adds what the second `configure` registers to the first.
     ///
@@ -84,14 +86,15 @@ impl RegistersDuckDb for ApplicationBuilder {
 }
 
 /// What the application and packages register for DuckDB: the default connection's
-/// [`Migrations`], [`Retention`] rules and compaction, and the Rust functions SQL calls on every
-/// connection.
+/// [`Migrations`], [`Retention`] rules, compaction and [`SearchIndex`]es, and the Rust functions
+/// SQL calls on every connection.
 #[derive(Debug, Default)]
 pub struct DuckDb {
     pub(crate) migrations: Migrations,
     pub(crate) retention: Vec<Retention>,
     pub(crate) compaction: Option<Duration>,
     pub(crate) functions: Vec<Function>,
+    pub(crate) search_indexes: Vec<SearchIndex>,
     /// Whether each test gets a database of its own in memory: `refresh_duckdb`.
     pub(crate) refresh: bool,
     /// Whether the service provider registered itself already, when `.duckdb(..)` runs twice.
@@ -123,6 +126,24 @@ impl DuckDb {
     /// don't put it off. While it copies, writes wait and running queries are cancelled.
     pub fn compaction(&mut self, interval: impl Into<ZonedDateTimeArithmetic>) -> &mut Self {
         self.compaction = Some(exact(interval));
+
+        self
+    }
+
+    /// Adds a full-text index on a table of the default connection, for [`search`](crate::search):
+    ///
+    /// ```ignore
+    /// duck.search_index(SearchIndex::table("posts").columns(["title", "body"]).stemmer(Stemmer::English));
+    /// ```
+    ///
+    /// The connection loads the `fts` [`Extension`](crate::Extension), or it doesn't open, with
+    /// [`Error::ExtensionNotEnabled`]. The index is built as the database opens, after the
+    /// migrations, unless it's there already as registered; see [`SearchIndex`]. A second index
+    /// on the same table replaces the first.
+    pub fn search_index(&mut self, index: SearchIndex) -> &mut Self {
+        self.search_indexes
+            .retain(|registered| registered.table_name() != index.table_name());
+        self.search_indexes.push(index);
 
         self
     }
@@ -246,6 +267,10 @@ impl ServiceProvider for DuckDbServiceProvider {
             .every(MAINTAIN_EVERY, async || Ok(compact_when_due().await?))
             .name("duckdb-compaction")
             .when(Host::is_server);
+        app.ticks()
+            .every(MAINTAIN_EVERY, async || Ok(rebuild_search_indexes_when_due().await?))
+            .name("duckdb-search")
+            .when(Host::is_server);
         commands::register(app.commands());
     }
 
@@ -363,6 +388,29 @@ async fn compact_when_due() -> Result<()> {
         compacted.before,
         compacted.after
     );
+
+    Ok(())
+}
+
+/// Rebuilds the search indexes whose `rebuild_every` is due, when the server holds the default
+/// connection. A rebuild that fails is logged, and the index stays as it was until the next.
+async fn rebuild_search_indexes_when_due() -> Result<()> {
+    let manager = manager().await?;
+    let due = manager.due_search_rebuilds();
+    if due.is_empty() {
+        return Ok(());
+    }
+    // A connection that doesn't open is the open tick's to log.
+    if manager.database(manager.default_connection()).await.is_err() {
+        return Ok(());
+    }
+
+    for table in due {
+        match manager.rebuild_search_index(&table).await {
+            Ok(()) => tracing::info!(table, "DuckDB rebuilt the search index of `{table}`"),
+            Err(error) => tracing::error!(table, "{error}"),
+        }
+    }
 
     Ok(())
 }

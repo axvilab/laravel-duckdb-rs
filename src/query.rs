@@ -73,6 +73,15 @@ impl Query<'static> {
     pub(crate) const fn in_transaction(link: Link) -> Self {
         Self::on(Target::Transaction(link))
     }
+
+    /// A query of the default connection with `sql` and its `?` parameters, built in the crate.
+    pub(crate) fn from_parts(sql: String, params: Vec<Param>) -> Self {
+        let mut query = Self::on(Target::Default);
+        query.sql = sql;
+        query.params = params;
+
+        query
+    }
 }
 
 impl Query<'_> {

@@ -1,6 +1,7 @@
 //! The console commands: `duckdb:migrate`, `duckdb:migrate:status`, `duckdb:migrate:fresh` and
 //! `make:duckdb-migration`, in the shapes of Laravel Rust's `migrate` commands, and
-//! `duckdb:status`, `duckdb:summarize`, `duckdb:compact` and `duckdb:extensions:install`.
+//! `duckdb:status`, `duckdb:summarize`, `duckdb:compact`, `duckdb:extensions:install` and
+//! `duckdb:search:rebuild`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
@@ -26,6 +27,10 @@ const LOCKED_HINT: &str = "The server runs the pending DuckDB migrations itself 
 const HELD_HINT: &str = "The server holds the DuckDB file, so only it can work on it. To run this command, stop \
                          the server first.";
 
+/// What `duckdb:search:rebuild` prints when the lock stopped it.
+const SEARCH_HINT: &str = "The server keeps the search indexes current itself, and rebuilds an index every \
+                           `rebuild_every` when it's set. To run this command, stop the server first.";
+
 /// What `duckdb:compact` prints when the lock stopped it.
 const COMPACT_HINT: &str = "The server compacts the file itself when `compaction` is set on its DuckDB builder. \
                             To run this command, stop the server first.";
@@ -39,7 +44,8 @@ pub(crate) fn register(commands: &mut Commands) {
         .add::<Status>()
         .add::<Summarize>()
         .add::<Compact>()
-        .add::<InstallExtensions>();
+        .add::<InstallExtensions>()
+        .add::<RebuildSearch>();
     #[cfg(feature = "app-database")]
     commands.add::<crate::archive::Archive>();
 }
@@ -405,6 +411,41 @@ impl InstallExtensions {
             } else {
                 console.info(format!("`{extension}` is installed already."));
             }
+        }
+
+        Ok(0)
+    }
+}
+
+/// Rebuild the DuckDB search indexes from their tables' rows, such as after updates.
+#[derive(clap::Parser)]
+#[command(name = "duckdb:search:rebuild")]
+struct RebuildSearch {
+    /// The table whose index to rebuild, instead of every index.
+    table: Option<String>,
+}
+
+#[laravel::console::command]
+impl RebuildSearch {
+    async fn handle(self, console: &mut Console) -> laravel::Result<u8> {
+        let manager = manager().await?;
+        let tables = self.table.map_or_else(|| manager.search_tables(), |table| vec![table]);
+        if tables.is_empty() {
+            console.info("No DuckDB search indexes are registered.");
+            return Ok(0);
+        }
+
+        for table in &tables {
+            console.step(format!("Rebuilding the search index of `{table}`..."));
+            match manager.rebuild_search_index(table).await {
+                Ok(()) => {}
+                Err(error @ Error::Locked { .. }) => return Ok(locked(console, &error, SEARCH_HINT)),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        match tables.len() {
+            1 => console.success("1 search index rebuilt."),
+            count => console.success(format!("{count} search indexes rebuilt.")),
         }
 
         Ok(0)
