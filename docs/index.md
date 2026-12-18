@@ -44,6 +44,8 @@ same way.
 - The application's own database attached as `app`, so one query joins both.
 - Exports into Parquet, CSV and JSON, and old rows moved from the application's database into
   Parquet files.
+- Counts per minute, hour or day, with the interval bound as a value.
+- Rust functions that SQL calls by name.
 - SQL closed off from the rest of the machine by default.
 
 ## Where to start

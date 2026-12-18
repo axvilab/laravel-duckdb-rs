@@ -14,6 +14,7 @@ use tokio::sync::mpsc;
 
 use crate::config::ConnectionConfig;
 use crate::extension;
+use crate::function::{self, Function};
 use crate::job::{Job, Pending, job, lock};
 use crate::sql::literal;
 use crate::trace::Listeners;
@@ -51,6 +52,8 @@ pub(crate) struct Opening {
     /// The absolute directories SQL may reach files in, without external access.
     pub(crate) allowed_directories: Vec<PathBuf>,
     pub(crate) listeners: Listeners,
+    /// The Rust functions SQL calls.
+    pub(crate) functions: Vec<Function>,
     pub(crate) prepare: Preparation,
 }
 
@@ -70,8 +73,8 @@ struct Lanes {
 }
 
 impl Database {
-    /// Opens the database, loads its extensions, prepares it, closes it to the outside as its
-    /// config says, and starts its threads. Blocking: it may replay the write-ahead log.
+    /// Opens the database, loads its extensions, registers its functions, prepares it, closes it
+    /// to the outside as its config says, and starts its threads. Blocking: it may replay the write-ahead log.
     pub(crate) fn open(opening: Opening) -> Result<Self> {
         let Opening {
             name,
@@ -80,6 +83,7 @@ impl Database {
             extensions,
             allowed_directories,
             listeners,
+            functions,
             prepare,
         } = opening;
         let claim = path.as_deref().map(FileClaim::take).transpose()?;
@@ -87,6 +91,8 @@ impl Database {
         for extension in &config.extensions {
             extension::load(&connection, *extension)?;
         }
+        // Registered once, in the database's catalog, they reach every connection cloned below.
+        function::register(&connection, &functions)?;
         prepare(&connection)?;
         close_off(&connection, &config, &allowed_directories)?;
         let closing = Arc::new(AtomicBool::new(false));

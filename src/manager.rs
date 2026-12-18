@@ -13,6 +13,7 @@ use tokio::sync::{OnceCell, RwLock};
 use crate::app::DuckDb;
 use crate::config::{ConnectionConfig, Storage};
 use crate::database::{Database, Lane, Opening, Preparation, blocking};
+use crate::function::Function;
 use crate::job::lock;
 use crate::maintenance::{self, Compacted, Retention};
 use crate::migrations::{Migrations, Ran, drop_all, migrate, ran};
@@ -35,6 +36,8 @@ pub(crate) struct Manager {
     listeners: Listeners,
     /// The migrations of the default connection, which run as it opens.
     migrations: Migrations,
+    /// The Rust functions SQL calls, registered on every database as it opens.
+    functions: Vec<Function>,
     /// The retention rules of the default connection, each with when it last ran.
     retention: Mutex<Vec<(Retention, Option<Instant>)>>,
     /// How often the server compacts the default connection's file.
@@ -84,6 +87,7 @@ impl Manager {
             shutdown_timeout,
             listeners,
             migrations: duck.migrations.clone(),
+            functions: duck.functions.clone(),
             retention: Mutex::new(duck.retention.iter().map(|rule| (rule.clone(), None)).collect()),
             compaction: duck.compaction,
             started: SystemTime::now(),
@@ -281,6 +285,7 @@ impl Manager {
             extensions: self.extension_directory(),
             allowed_directories: self.allowed_directories()?,
             listeners: self.listeners.clone(),
+            functions: self.functions.clone(),
             prepare: open_preparation(&config)?,
             config,
         };

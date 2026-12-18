@@ -5,7 +5,7 @@ use std::fmt;
 use duckdb::types::{TimeUnit, Value};
 use jiff::civil::{Date, DateTime, Time};
 use jiff::tz::Offset;
-use jiff::{SignedDuration, Timestamp};
+use jiff::{SignedDuration, Span, Timestamp};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use uuid::Uuid;
@@ -41,6 +41,7 @@ impl Param {
 /// A type that binds to a `{value}` in [`query!`](crate::query!).
 ///
 /// Integers, floats, `bool`, strings, bytes, `jiff` timestamps, dates, times and date-times,
+/// `jiff::Span`, `jiff::SignedDuration` and `std::time::Duration` (as an `INTERVAL`),
 /// `uuid::Uuid`, `serde_json::Value`, [`Json`], and `Option` of each implement it. A type of your
 /// own encodes as one of those:
 ///
@@ -147,6 +148,53 @@ impl Encode for Time {
     }
 }
 
+/// A span binds as an `INTERVAL` of months, days and microseconds: years count as 12 months,
+/// weeks as 7 days, and the units below a day as microseconds, so `5.minutes()` is `INTERVAL 5
+/// MINUTE` and `1.month()` stays a calendar month. Nanoseconds below a microsecond are dropped,
+/// as DuckDB keeps none.
+impl Encode for Span {
+    fn encode(&self) -> Param {
+        let months = i128::from(self.get_years()) * 12 + i128::from(self.get_months());
+        let days = i128::from(self.get_weeks()) * 7 + i128::from(self.get_days());
+        let micros = i128::from(self.get_hours()) * i128::from(MICROS_PER_HOUR)
+            + i128::from(self.get_minutes()) * i128::from(MICROS_PER_MINUTE)
+            + i128::from(self.get_seconds()) * i128::from(MICROS_PER_SECOND)
+            + i128::from(self.get_milliseconds()) * 1_000
+            + i128::from(self.get_microseconds())
+            + i128::from(self.get_nanoseconds()) / 1_000;
+
+        interval(months, days, micros, self)
+    }
+}
+
+/// A duration binds as an `INTERVAL` of microseconds, such as `INTERVAL 90 SECOND`.
+impl Encode for SignedDuration {
+    fn encode(&self) -> Param {
+        interval(0, 0, self.as_micros(), self)
+    }
+}
+
+/// A duration binds as an `INTERVAL` of microseconds, such as `INTERVAL 90 SECOND`.
+impl Encode for std::time::Duration {
+    fn encode(&self) -> Param {
+        let micros = i128::try_from(self.as_micros()).unwrap_or(i128::MAX);
+
+        interval(0, 0, micros, &format_args!("{self:?}"))
+    }
+}
+
+/// An `INTERVAL` of `months`, `days` and `micros`, or the error of a `value` too long for one.
+fn interval(months: i128, days: i128, micros: i128, value: &dyn fmt::Display) -> Param {
+    let nanos = micros.checked_mul(1_000).and_then(|nanos| i64::try_from(nanos).ok());
+    let (Ok(months), Ok(days), Some(nanos)) = (i32::try_from(months), i32::try_from(days), nanos) else {
+        return Param(Encoded::Invalid(format!(
+            "{value} is longer than a DuckDB INTERVAL holds"
+        )));
+    };
+
+    Param::value(Value::Interval { months, days, nanos })
+}
+
 impl Encode for Uuid {
     fn encode(&self) -> Param {
         Param::value(self.to_string())
@@ -179,9 +227,9 @@ pub struct Json<T>(pub T);
 /// A type that [`Row::try_get`] reads a column as.
 ///
 /// Integers, floats, `bool`, `String`, `Vec<u8>`, `jiff` timestamps, dates, times and
-/// date-times, `uuid::Uuid`, `serde_json::Value`, [`Json`], and `Option` of each implement it.
-/// Integers convert between widths only when the value fits. A type of your own reads as one of
-/// those:
+/// date-times, `jiff::Span` and `jiff::SignedDuration` (from an `INTERVAL`), `uuid::Uuid`,
+/// `serde_json::Value`, [`Json`], and `Option` of each implement it. Integers convert between
+/// widths only when the value fits. A type of your own reads as one of those:
 ///
 /// ```
 /// use laravel_duckdb::{Decode, Row};
@@ -367,6 +415,59 @@ impl Decode for Time {
     }
 }
 
+/// An `INTERVAL` reads as a span of months, days, hours, minutes, seconds and microseconds,
+/// such as `INTERVAL 90 MINUTE` as 1 hour and 30 minutes. An interval whose parts have
+/// different signs, such as `INTERVAL '1 month -2 days'`, is an error: a span has one sign.
+impl Decode for Span {
+    fn decode(row: &Row, index: usize) -> Result<Self> {
+        let (months, days, micros) = interval_parts(row, index, "jiff::Span")?;
+        let negative = months < 0 || days < 0 || micros < 0;
+        if negative && (months > 0 || days > 0 || micros > 0) {
+            return Err(Error::decode(
+                "",
+                "the INTERVAL has parts of both signs, which a jiff::Span can't hold",
+            ));
+        }
+        let micros = micros.saturating_abs();
+        let span = Span::new()
+            .try_months(months.saturating_abs())
+            .and_then(|span| span.try_days(days.saturating_abs()))
+            .and_then(|span| span.try_hours(micros / MICROS_PER_HOUR))
+            .and_then(|span| span.try_minutes(micros % MICROS_PER_HOUR / MICROS_PER_MINUTE))
+            .and_then(|span| span.try_seconds(micros % MICROS_PER_MINUTE / MICROS_PER_SECOND))
+            .and_then(|span| span.try_microseconds(micros % MICROS_PER_SECOND))
+            .map_err(|error| Error::decode("", error.to_string()))?;
+
+        Ok(if negative { span.negate() } else { span })
+    }
+}
+
+/// An `INTERVAL` without months reads as a duration, a day counting as 24 hours. One with months
+/// is an error, as a month has no fixed length: read it as `jiff::Span`.
+impl Decode for SignedDuration {
+    fn decode(row: &Row, index: usize) -> Result<Self> {
+        let (months, days, micros) = interval_parts(row, index, "jiff::SignedDuration")?;
+        if months != 0 {
+            return Err(Error::decode(
+                "",
+                "an INTERVAL with months has no fixed length; read it as jiff::Span",
+            ));
+        }
+
+        SignedDuration::from_secs(i64::from(days) * SECONDS_PER_DAY)
+            .checked_add(SignedDuration::from_micros(micros))
+            .ok_or_else(|| Error::decode("", "the INTERVAL is longer than a jiff::SignedDuration holds"))
+    }
+}
+
+/// The months, days and microseconds of the `INTERVAL` column at `index`.
+fn interval_parts(row: &Row, index: usize, wanted: &str) -> Result<(i32, i32, i64)> {
+    match row.raw(index)? {
+        Value::Interval { months, days, nanos } => Ok((*months, *days, nanos / 1_000)),
+        other => Err(mismatch(other, wanted)),
+    }
+}
+
 impl Decode for Uuid {
     fn decode(row: &Row, index: usize) -> Result<Self> {
         match row.raw(index)? {
@@ -395,6 +496,9 @@ impl<T: DeserializeOwned> Decode for Json<T> {
 
 const EPOCH: Date = jiff::civil::date(1970, 1, 1);
 const SECONDS_PER_DAY: i64 = 86_400;
+const MICROS_PER_SECOND: i64 = 1_000_000;
+const MICROS_PER_MINUTE: i64 = 60 * MICROS_PER_SECOND;
+const MICROS_PER_HOUR: i64 = 60 * MICROS_PER_MINUTE;
 
 /// The error for a column whose value isn't of the type asked for.
 fn mismatch(value: &Value, wanted: &str) -> Error {

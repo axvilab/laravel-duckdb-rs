@@ -4,6 +4,21 @@ All notable changes to this package are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the package follows
 [Semantic Versioning](https://semver.org/).
 
+## [0.2.0] - 2026-12-18
+
+### Added
+
+- `jiff::Span`, `jiff::SignedDuration` and `std::time::Duration` bind as a DuckDB `INTERVAL`, so
+  `time_bucket({every}, viewed_at)` takes `5.minutes()`; an `INTERVAL` column reads as a `Span`,
+  or as a `SignedDuration` when it has no months.
+- `duck.function(name, function)` and `duck.volatile_function(name, function)` on the DuckDB
+  builder: a Rust function or closure that SQL calls by name, registered on every connection as
+  its database opens. `ScalarFunction`, `FunctionArg` and `FunctionOutput` name the shapes it
+  takes: up to four `bool`, `i32`, `i64`, `f64`, `&str`, `String` or `jiff::Timestamp`
+  arguments, and one of those, an `Option` or a `Result` as its result.
+- Guide pages: Time series (`time_bucket`, gap filling, `ASOF JOIN`, `PIVOT`, `QUALIFY`,
+  `approx_count_distinct`) and Rust functions in SQL.
+
 ## [0.1.0] - 2026-12-18
 
 The first release: DuckDB for Laravel Rust 0.4.
