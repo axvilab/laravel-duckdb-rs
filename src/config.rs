@@ -24,6 +24,9 @@ pub(crate) const DEFAULT_CONNECTION: &str = "default";
 /// | `DUCKDB_THREADS` | DuckDB's own (one per core) | threads DuckDB may use for one query |
 /// | `DUCKDB_MEMORY_LIMIT` | DuckDB's own (80% of RAM) | most memory DuckDB may use, such as `4GB` or `512MB` |
 /// | `DUCKDB_QUERY_TIMEOUT` | none | longest a query may wait and run, in whole seconds |
+/// | `DUCKDB_FLUSH_EVERY` | `1` | longest an [`append`](crate::append)ed row waits before it's written, in whole seconds |
+/// | `DUCKDB_FLUSH_ROWS` | `10000` | appended rows that are written at once, without waiting for `DUCKDB_FLUSH_EVERY` |
+/// | `DUCKDB_QUEUE_ROWS` | `100000` | appended rows that may wait for the writer; more fail with [`Error::QueueFull`](crate::Error::QueueFull) |
 ///
 /// Add more connections in `with_config`:
 ///
@@ -100,6 +103,14 @@ pub struct ConnectionConfig {
     pub memory_limit: Option<MemoryLimit>,
     /// Longest a query may wait and run before it's cancelled; `None` for no limit.
     pub query_timeout: Option<Duration>,
+    /// Longest an [`append`](crate::append)ed row waits in memory before it's written. Zero
+    /// writes every batch as it comes.
+    pub flush_every: Duration,
+    /// Appended rows that are written at once, without waiting for `flush_every`.
+    pub flush_rows: NonZeroUsize,
+    /// Appended rows that may wait for the writer. An append that doesn't fit fails with
+    /// [`Error::QueueFull`](crate::Error::QueueFull).
+    pub queue_rows: NonZeroUsize,
 }
 
 impl Default for ConnectionConfig {
@@ -131,6 +142,9 @@ impl ConnectionConfig {
             threads: None,
             memory_limit: None,
             query_timeout: None,
+            flush_every: Duration::from_secs(1),
+            flush_rows: NonZeroUsize::MIN.saturating_add(9_999),
+            queue_rows: NonZeroUsize::MIN.saturating_add(99_999),
         }
     }
 
@@ -138,6 +152,7 @@ impl ConnectionConfig {
         let defaults = Self::default();
         let storage = env.get::<Storage>("DUCKDB_PATH").unwrap_or(defaults.storage);
         let query_timeout = env.get::<u64>("DUCKDB_QUERY_TIMEOUT").map(Duration::from_secs);
+        let flush_every = env.get::<u64>("DUCKDB_FLUSH_EVERY").map(Duration::from_secs);
 
         Self {
             storage,
@@ -147,6 +162,9 @@ impl ConnectionConfig {
             threads: env.get("DUCKDB_THREADS"),
             memory_limit: env.get("DUCKDB_MEMORY_LIMIT"),
             query_timeout,
+            flush_every: flush_every.unwrap_or(defaults.flush_every),
+            flush_rows: env.get("DUCKDB_FLUSH_ROWS").unwrap_or(defaults.flush_rows),
+            queue_rows: env.get("DUCKDB_QUEUE_ROWS").unwrap_or(defaults.queue_rows),
         }
     }
 
@@ -194,6 +212,33 @@ impl ConnectionConfig {
     #[must_use]
     pub const fn query_timeout(mut self, timeout: Duration) -> Self {
         self.query_timeout = Some(timeout);
+
+        self
+    }
+
+    /// Writes appended rows at least every `every`, so none waits in memory longer. Zero writes
+    /// every batch as it comes.
+    #[must_use]
+    pub const fn flush_every(mut self, every: Duration) -> Self {
+        self.flush_every = every;
+
+        self
+    }
+
+    /// Writes appended rows as soon as `rows` of them wait, without waiting for
+    /// [`flush_every`](Self::flush_every).
+    #[must_use]
+    pub const fn flush_rows(mut self, rows: NonZeroUsize) -> Self {
+        self.flush_rows = rows;
+
+        self
+    }
+
+    /// Lets `rows` appended rows wait for the writer; an append that doesn't fit fails with
+    /// [`Error::QueueFull`](crate::Error::QueueFull).
+    #[must_use]
+    pub const fn queue_rows(mut self, rows: NonZeroUsize) -> Self {
+        self.queue_rows = rows;
 
         self
     }
@@ -331,6 +376,9 @@ mod tests {
             ("DUCKDB_THREADS", "2"),
             ("DUCKDB_MEMORY_LIMIT", "1GB"),
             ("DUCKDB_QUERY_TIMEOUT", "30"),
+            ("DUCKDB_FLUSH_EVERY", "5"),
+            ("DUCKDB_FLUSH_ROWS", "500"),
+            ("DUCKDB_QUEUE_ROWS", "2000"),
         ]);
         let config = DuckDbConfig::from_env(&env);
         let connection = &config.connections[DEFAULT_CONNECTION];
@@ -342,16 +390,39 @@ mod tests {
         assert_eq!(connection.threads.map(NonZeroUsize::get), Some(2));
         assert_eq!(connection.memory_limit, Some(MemoryLimit::gigabytes(1)));
         assert_eq!(connection.query_timeout, Some(Duration::from_secs(30)));
+        assert_eq!(connection.flush_every, Duration::from_secs(5));
+        assert_eq!(connection.flush_rows.get(), 500);
+        assert_eq!(connection.queue_rows.get(), 2000);
+    }
+
+    #[test]
+    fn appends_flush_every_second_or_ten_thousand_rows_by_default() {
+        let connection = ConnectionConfig::memory();
+
+        assert_eq!(connection.flush_every, Duration::from_secs(1));
+        assert_eq!(connection.flush_rows.get(), 10_000);
+        assert_eq!(connection.queue_rows.get(), 100_000);
     }
 
     #[test]
     fn invalid_values_stop_the_application() {
-        let env = Env::from_iter([("DUCKDB_READERS", "0"), ("DUCKDB_MEMORY_LIMIT", "lots")]);
+        let env = Env::from_iter([
+            ("DUCKDB_READERS", "0"),
+            ("DUCKDB_MEMORY_LIMIT", "lots"),
+            ("DUCKDB_FLUSH_EVERY", "250ms"),
+            ("DUCKDB_QUEUE_ROWS", "0"),
+        ]);
         let config = DuckDbConfig::from_env(&env);
         let problems = env.validate().expect_err("the values are invalid").to_string();
 
-        assert!(problems.contains("DUCKDB_READERS"), "{problems}");
-        assert!(problems.contains("DUCKDB_MEMORY_LIMIT"), "{problems}");
+        for variable in [
+            "DUCKDB_READERS",
+            "DUCKDB_MEMORY_LIMIT",
+            "DUCKDB_FLUSH_EVERY",
+            "DUCKDB_QUEUE_ROWS",
+        ] {
+            assert!(problems.contains(variable), "{variable}: {problems}");
+        }
         assert_eq!(config.connections[DEFAULT_CONNECTION].readers.get(), 4);
     }
 }

@@ -35,29 +35,45 @@
 //! # Threads
 //!
 //! Each connection has one writer thread and two lanes of readers, each thread with its own
-//! connection to the database. Writes run one at a time on the writer; reads run on the quick
-//! lane, or on the heavy lane after [`Query::heavy`], so a slow report never holds up a page.
-//! Dropping a query's future cancels the query in DuckDB, and `DUCKDB_QUERY_TIMEOUT` caps how
-//! long one may take.
+//! connection to the database. Writes and [`transaction`]s run one at a time on the writer;
+//! reads run on the quick lane, or on the heavy lane after [`Query::heavy`], so a slow report
+//! never holds up a page. Dropping a query's future cancels the query in DuckDB, and
+//! `DUCKDB_QUERY_TIMEOUT` caps how long one may take.
+//!
+//! # Fast inserts
+//!
+//! [`append`] queues rows and returns at once; the writer writes them in batches through
+//! DuckDB's appender, every `DUCKDB_FLUSH_EVERY` or `DUCKDB_FLUSH_ROWS`, whichever comes first.
+//! [`flush`] waits until they're written. A crash loses the rows not written yet; a server that
+//! stops normally writes them all, within its `SERVER_SHUTDOWN_TIMEOUT`.
 
 mod app;
+mod append;
 mod config;
 mod database;
 mod error;
+mod job;
 mod manager;
 mod query;
 mod row;
+mod transaction;
 mod value;
+mod writer;
 
 pub use crate::app::{RegistersDuckDb, close, is_owner};
+pub use crate::append::{IntoRow, append, flush};
 pub use crate::config::{AccessMode, ConnectionConfig, DuckDbConfig, MemoryLimit, Storage};
 pub use crate::error::{Error, Result};
 pub use crate::query::{Connection, Query, connection};
 pub use crate::row::{ColumnIndex, FromRow, Row};
+pub use crate::transaction::{Transaction, transaction, transaction_with_attempts};
 pub use crate::value::{Decode, Encode, Json, Param};
 
 /// Derives [`FromRow`](trait@FromRow): see that trait.
 pub use laravel_duckdb_macros::FromRow;
+
+/// Derives [`IntoRow`](trait@IntoRow): see that trait.
+pub use laravel_duckdb_macros::IntoRow;
 
 /// Builds a [`Query`] from SQL, binding `{value}` to the variable `value` in scope.
 ///
@@ -69,17 +85,22 @@ pub use laravel_duckdb_macros::FromRow;
 /// - `{{` and `}}` write literal braces, such as in a struct literal `{{'a': 1}}`;
 /// - bindings can't appear inside quotes or comments, and `?` or `$1` parameters are refused.
 ///
-/// A first argument picks a named [`connection`]:
+/// A first argument picks a named [`connection`], or the [`Transaction`] to run in:
 ///
 /// ```no_run
 /// use laravel_duckdb as duck;
 ///
-/// # async fn example(id: i64, ids: Vec<i64>) -> duck::Result<()> {
+/// # async fn example(id: i64, ids: Vec<i64>) -> laravel::Result<()> {
 /// duck::query!("DELETE FROM events WHERE id = {id}").execute().await?;
 /// let rows = duck::query!("SELECT * FROM events WHERE id IN ({...ids})").select().await?;
 /// let count = duck::query!(duck::connection("archive")?, "SELECT count(*) FROM events")
 ///     .scalar::<i64>()
 ///     .await?;
+/// duck::transaction(async |tx| {
+///     duck::query!(tx, "DELETE FROM events WHERE id = {id}").execute().await?;
+///     Ok(())
+/// })
+/// .await?;
 /// # Ok(())
 /// # }
 /// ```

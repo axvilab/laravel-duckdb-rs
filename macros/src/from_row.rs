@@ -3,37 +3,21 @@
 
 use proc_macro2::TokenStream;
 use quote::{quote, quote_spanned};
-use syn::ext::IdentExt;
 use syn::spanned::Spanned;
-use syn::{
-    Data, DataStruct, DeriveInput, Field, Fields, GenericArgument, LitStr, PathArguments, Type, parse_quote_spanned,
-};
+use syn::{DeriveInput, parse_quote_spanned};
+
+use crate::fields::{Column, named_fields, option_inner};
 
 pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
-    if let Some(attr) = input.attrs.iter().find(|attr| attr.path().is_ident("db")) {
-        return Err(syn::Error::new_spanned(
-            attr,
-            "`FromRow` doesn't support container `#[db]` attributes",
-        ));
-    }
-    let Data::Struct(DataStruct {
-        fields: Fields::Named(fields),
-        ..
-    }) = input.data
-    else {
-        return Err(syn::Error::new_spanned(
-            input.ident,
-            "`FromRow` requires a named-field struct",
-        ));
-    };
+    let fields = named_fields(&input, "FromRow")?;
     let name = input.ident;
     let mut generics = input.generics;
     let mut assignments = Vec::new();
-    for field in fields.named {
+    for field in fields {
         let Some(ident) = field.ident.as_ref() else {
             continue;
         };
-        let Column { name: column, json } = Column::of(&field, ident)?;
+        let Column { name: column, json } = Column::of(&field, ident, "FromRow")?;
         let ty = &field.ty;
         // An `Option` field reads SQL NULL and JSON null alike as `None`.
         let (decoded, unwrap) = match (json, option_inner(ty)) {
@@ -60,59 +44,6 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
             }
         }
     })
-}
-
-struct Column {
-    name: LitStr,
-    json: bool,
-}
-
-impl Column {
-    fn of(field: &Field, ident: &syn::Ident) -> syn::Result<Self> {
-        let mut rename: Option<LitStr> = None;
-        let mut json = false;
-        for attr in field.attrs.iter().filter(|attr| attr.path().is_ident("db")) {
-            attr.parse_nested_meta(|meta| {
-                if meta.path.is_ident("rename") {
-                    if rename.is_some() {
-                        return Err(meta.error("duplicate `FromRow` `rename`"));
-                    }
-                    rename = Some(meta.value()?.parse()?);
-                } else if meta.path.is_ident("json") {
-                    if json {
-                        return Err(meta.error("duplicate `FromRow` `json`"));
-                    }
-                    json = true;
-                } else {
-                    return Err(meta.error("`FromRow` supports `#[db(rename = \"column\")]` and `#[db(json)]`"));
-                }
-                Ok(())
-            })?;
-        }
-
-        Ok(Self {
-            name: rename.unwrap_or_else(|| LitStr::new(&ident.unraw().to_string(), ident.span())),
-            json,
-        })
-    }
-}
-
-/// `T` of a field written as `Option<T>`.
-fn option_inner(ty: &Type) -> Option<&Type> {
-    let Type::Path(path) = ty else {
-        return None;
-    };
-    let segment = path.path.segments.last()?;
-    if segment.ident != "Option" {
-        return None;
-    }
-    let PathArguments::AngleBracketed(arguments) = &segment.arguments else {
-        return None;
-    };
-    match arguments.args.first()? {
-        GenericArgument::Type(inner) => Some(inner),
-        _ => None,
-    }
 }
 
 #[cfg(test)]

@@ -41,6 +41,9 @@ struct DuckDbServiceProvider;
 /// How often the server tries again to open a file another process held when it started.
 const OPEN_EVERY: Duration = Duration::from_secs(60);
 
+/// How often the server logs again that another process still holds a file.
+const LOCKED_LOG_EVERY: Duration = Duration::from_hours(1);
+
 /// The close tick never comes due on its own: it runs once, as the server stops.
 const NEVER: Duration = Duration::from_hours(10 * 365 * 24);
 
@@ -52,7 +55,8 @@ impl ServiceProvider for DuckDbServiceProvider {
     fn register(&self, app: &mut Registrar) {
         let config = app.config().section::<DuckDbConfig>().clone();
         let base_path = app.config().app.base_path.clone();
-        app.instance(Manager::new(config, base_path));
+        let shutdown_timeout = *app.config().server.shutdown_timeout;
+        app.instance(Manager::new(config, base_path, shutdown_timeout));
 
         app.ticks()
             .every(OPEN_EVERY, async || Ok(open().await?))
@@ -67,25 +71,46 @@ impl ServiceProvider for DuckDbServiceProvider {
     }
 }
 
-/// Opens every connection, so the server holds its files from the start.
+/// Opens every connection, so the server holds its files from the start. A file another
+/// process holds is logged the first time and then once an hour, not on every try.
 async fn open() -> Result<()> {
     let manager = manager().await?;
     for name in manager.connections() {
-        manager.database(name).await?;
+        match manager.database(name).await {
+            Ok(_) if manager.opened_after_lock(name) => {
+                tracing::info!(connection = name, "DuckDB opened the file that another process held");
+            }
+            Ok(_) => {}
+            Err(error @ Error::Locked { .. }) => {
+                if manager.should_log_locked(name, LOCKED_LOG_EVERY) {
+                    tracing::warn!(
+                        connection = name,
+                        "{error}; the server tries again every {OPEN_EVERY:?}, and logs this again in \
+                         {LOCKED_LOG_EVERY:?} if it still can't open it"
+                    );
+                }
+            }
+            Err(error) => return Err(error),
+        }
     }
 
     Ok(())
 }
 
-/// Checkpoints and closes every open connection of the application. Queries after it fail with
-/// [`Error::Closed`].
+/// Writes the appended rows, checkpoints and closes every open connection of the application.
+/// Queries after it fail with [`Error::Closed`].
 ///
 /// The server does this by itself as it stops. A console command that wrote to DuckDB calls it
 /// before it ends, so the next process to open the file doesn't replay the write-ahead log.
 ///
+/// Each connection gets at most the server's `shutdown_timeout` (`SERVER_SHUTDOWN_TIMEOUT`).
+/// When that runs out, the writes still queued are dropped and logged, and the write-ahead log
+/// keeps everything written before.
+///
 /// # Errors
 ///
-/// Returns the first error of a checkpoint or close.
+/// Returns the first error of a checkpoint or close; [`Error::Timeout`] when a connection
+/// didn't close in time; an error for appended rows that were lost.
 pub async fn close() -> Result<()> {
     manager().await?.close().await
 }

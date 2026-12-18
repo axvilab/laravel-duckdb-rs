@@ -6,11 +6,16 @@ use std::path::Path;
 
 use laravel::foundation::ApplicationBuilder;
 use laravel::testing::prelude::*;
-use laravel_duckdb::{self as duck, Query, RegistersDuckDb};
+use laravel_duckdb::{self as duck, ConnectionConfig, DuckDbConfig, Query, RegistersDuckDb};
 
 /// A query that runs for minutes, until it's cancelled.
-pub fn slow() -> Query {
+pub fn slow() -> Query<'static> {
     duck::query!("SELECT sum(hash(i)) FROM range(1000000000000) t(i)")
+}
+
+/// A write that holds the writer for minutes, until it's cancelled.
+pub fn slow_write() -> Query<'static> {
+    duck::query!("CREATE TABLE slow AS SELECT sum(hash(i)) AS x FROM range(1000000000000) t(i)")
 }
 
 /// A test application whose DuckDB settings come from `envs`.
@@ -30,4 +35,14 @@ pub fn memory() -> Application {
 /// A test application with the database in `path`.
 pub fn file(path: &Path) -> Application {
     configure([("DUCKDB_PATH", path.to_str().expect("the path is UTF-8"))]).create()
+}
+
+/// A test application whose default connection is `connection`.
+pub fn with_default(connection: ConnectionConfig) -> ApplicationBuilder {
+    configure([]).with_config(move |config, _| {
+        config.section_mut::<DuckDbConfig>().add_connection(
+            "default",
+            connection.threads(std::num::NonZeroUsize::MIN.saturating_add(1)),
+        );
+    })
 }

@@ -28,6 +28,14 @@ impl Param {
     fn value(value: impl Into<Value>) -> Self {
         Self(Encoded::Value(value.into()))
     }
+
+    /// The value to bind, or the error of a value that couldn't be encoded.
+    pub(crate) fn into_value(self) -> Result<Value> {
+        match self.0 {
+            Encoded::Value(value) => Ok(value),
+            Encoded::Invalid(message) => Err(Error::Query(message)),
+        }
+    }
 }
 
 /// A type that binds to a `{value}` in [`query!`](crate::query!).

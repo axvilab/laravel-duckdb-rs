@@ -1,14 +1,16 @@
 //! [`Query`], which [`query!`](crate::query!) builds, and the named connections it runs on.
 
 use std::fmt;
+use std::marker::PhantomData;
 use std::sync::Arc;
 
 use duckdb::types::Value;
 
-use crate::database::Lane;
+use crate::append::{batch, flush_on, queue};
+use crate::database::{Database, Lane};
 use crate::manager::manager;
-use crate::value::Encoded;
-use crate::{Decode, DuckDbConfig, Encode, Error, FromRow, Param, Result, Row};
+use crate::transaction::{Link, Transaction, joined, transaction_on, transaction_with_attempts_on};
+use crate::{Decode, DuckDbConfig, Encode, Error, FromRow, IntoRow, Param, Result, Row};
 
 /// A query that [`query!`](crate::query!) built. It runs when one of its methods is awaited.
 ///
@@ -16,22 +18,44 @@ use crate::{Decode, DuckDbConfig, Encode, Error, FromRow, Param, Result, Row};
 /// readers, or on the heavy readers after [`heavy`](Self::heavy). Writes (`execute`,
 /// `statement`, `unprepared`) run one at a time on the writer.
 ///
+/// Inside a [`transaction`](crate::transaction), every query runs in the transaction: one built
+/// with the transaction, `duck::query!(tx, "...")`, borrows it until it runs, and the others on
+/// the same connection join it.
+///
 /// Dropping the future of a running query, such as when the request that awaits it ends,
 /// cancels the query in DuckDB.
 #[must_use = "a query does nothing until one of its methods is awaited"]
-pub struct Query {
-    connection: Option<String>,
+pub struct Query<'t> {
+    target: Target,
     sql: String,
     params: Vec<Param>,
     heavy: bool,
     empty_list: bool,
+    transaction: PhantomData<&'t mut Transaction>,
+}
+
+/// Where a query runs.
+enum Target {
+    Default,
+    Named(String),
+    Transaction(Link),
+}
+
+impl fmt::Debug for Target {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Default => f.write_str("default"),
+            Self::Named(name) => f.write_str(name),
+            Self::Transaction(_) => f.write_str("transaction"),
+        }
+    }
 }
 
 /// Shows the SQL but not the bound values, which may be secrets.
-impl fmt::Debug for Query {
+impl fmt::Debug for Query<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Query")
-            .field("connection", &self.connection)
+            .field("connection", &self.target)
             .field("sql", &self.sql)
             .field("bindings", &self.params.len())
             .field("heavy", &self.heavy)
@@ -39,19 +63,26 @@ impl fmt::Debug for Query {
     }
 }
 
-impl Query {
+impl Query<'static> {
     #[doc(hidden)]
     pub const fn __template() -> Self {
-        Self::on(None)
+        Self::on(Target::Default)
     }
 
-    const fn on(connection: Option<String>) -> Self {
+    pub(crate) const fn in_transaction(link: Link) -> Self {
+        Self::on(Target::Transaction(link))
+    }
+}
+
+impl Query<'_> {
+    const fn on(target: Target) -> Self {
         Self {
-            connection,
+            target,
             sql: String::new(),
             params: Vec::new(),
             heavy: false,
             empty_list: false,
+            transaction: PhantomData,
         }
     }
 
@@ -72,7 +103,7 @@ impl Query {
     }
 
     /// Runs the read on the heavy readers, so a slow report never holds up the quick reads that
-    /// pages and APIs wait for. Writes ignore it.
+    /// pages and APIs wait for. Writes, and queries in a transaction, ignore it.
     pub const fn heavy(mut self) -> Self {
         self.heavy = true;
 
@@ -128,12 +159,13 @@ impl Query {
     }
 
     /// Runs a write, such as `INSERT`, `UPDATE` or `DELETE`, and returns how many rows it
-    /// changed.
+    /// changed. It runs after the rows [`append`](crate::append)ed before it are written.
     ///
     /// # Errors
     ///
-    /// Returns an error when the connection can't be opened or the statement fails.
-    pub async fn execute(self) -> Result<u64> {
+    /// Returns an error when the connection can't be opened or the statement fails;
+    /// [`Error::Conflict`] when a transaction that hasn't committed changed the same rows.
+    pub async fn execute(mut self) -> Result<u64> {
         let (sql, params) = self.prepared()?;
         self.run(Lane::Writer, move |connection| {
             let changed = connection.prepare(&sql)?.execute(duckdb::params_from_iter(params))?;
@@ -160,50 +192,61 @@ impl Query {
     ///
     /// Returns an error when the query has bindings, the connection can't be opened, or the SQL
     /// fails.
-    pub async fn unprepared(self) -> Result<()> {
+    pub async fn unprepared(mut self) -> Result<()> {
         if !self.params.is_empty() {
             return Err(Error::Query("unprepared SQL can't have bindings".to_owned()));
         }
-        let sql = self.sql.clone();
+        let sql = std::mem::take(&mut self.sql);
         self.run(Lane::Writer, move |connection| Ok(connection.execute_batch(&sql)?))
             .await
     }
 
     /// Reads at most `limit` rows, or every row.
-    async fn fetch(self, limit: Option<usize>) -> Result<Vec<Row>> {
+    async fn fetch(mut self, limit: Option<usize>) -> Result<Vec<Row>> {
         let lane = if self.heavy { Lane::Heavy } else { Lane::Reader };
         let (sql, params) = self.prepared()?;
         self.run(lane, move |connection| read_rows(connection, &sql, params, limit))
             .await
     }
 
-    /// The SQL and its values, or the error of a binding that can't run.
-    fn prepared(&self) -> Result<(String, Vec<Value>)> {
+    /// Takes the SQL and its values, or the error of a binding that can't run.
+    fn prepared(&mut self) -> Result<(String, Vec<Value>)> {
         if self.empty_list {
             return Err(Error::Query("`{...values}` expanded an empty list".to_owned()));
         }
-        let params = self
-            .params
-            .iter()
-            .map(|param| match &param.0 {
-                Encoded::Value(value) => Ok(value.clone()),
-                Encoded::Invalid(message) => Err(Error::Query(message.clone())),
-            })
+        let params = std::mem::take(&mut self.params)
+            .into_iter()
+            .map(Param::into_value)
             .collect::<Result<_>>()?;
 
-        Ok((self.sql.clone(), params))
+        Ok((std::mem::take(&mut self.sql), params))
     }
 
+    /// Runs `work` in the query's transaction, in the task's transaction on the same
+    /// connection, or on `lane`.
     async fn run<T: Send + 'static>(
-        &self,
+        self,
         lane: Lane,
         work: impl FnOnce(&duckdb::Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        let manager = manager().await?;
-        let name = self.connection.as_deref().unwrap_or(manager.default_connection());
+        let database = match self.target {
+            Target::Transaction(link) => return link.run(work).await,
+            Target::Default => database(None).await?,
+            Target::Named(name) => database(Some(&name)).await?,
+        };
+        if let Some(link) = joined(&database) {
+            return link.run(work).await;
+        }
 
-        manager.database(name).await?.run(lane, work).await
+        database.run(lane, work).await
     }
+}
+
+/// The open database of the connection `name`, or of the default connection.
+pub(crate) async fn database(name: Option<&str>) -> Result<Arc<Database>> {
+    let manager = manager().await?;
+
+    manager.database(name.unwrap_or(manager.default_connection())).await
 }
 
 fn read_rows(connection: &duckdb::Connection, sql: &str, params: Vec<Value>, limit: Option<usize>) -> Result<Vec<Row>> {
@@ -249,8 +292,58 @@ impl Connection {
     }
 
     #[doc(hidden)]
-    pub fn __template(&self) -> Query {
-        Query::on(Some(self.name.clone()))
+    pub fn __template(&self) -> Query<'static> {
+        Query::on(Target::Named(self.name.clone()))
+    }
+
+    /// Queues `rows` for the table `table` on this connection, as [`append`](crate::append)
+    /// does on the default one.
+    ///
+    /// # Errors
+    ///
+    /// As [`append`](crate::append).
+    pub fn append<T: IntoRow>(
+        &self,
+        table: &str,
+        rows: impl IntoIterator<Item = T>,
+    ) -> impl Future<Output = Result<()>> + Send {
+        queue(Some(self.name.clone()), batch(table, rows))
+    }
+
+    /// Waits until every row appended to this connection before it is written, as
+    /// [`flush`](crate::flush) does on the default one.
+    ///
+    /// # Errors
+    ///
+    /// As [`flush`](crate::flush).
+    pub async fn flush(&self) -> Result<()> {
+        flush_on(Some(&self.name)).await
+    }
+
+    /// Runs `callback` in a transaction on this connection, as
+    /// [`transaction`](crate::transaction) does on the default one.
+    ///
+    /// # Errors
+    ///
+    /// As [`transaction`](crate::transaction).
+    pub async fn transaction<T, F>(&self, callback: F) -> laravel::Result<T>
+    where
+        F: AsyncFnOnce(&mut Transaction) -> laravel::Result<T>,
+    {
+        transaction_on(Some(&self.name), callback).await
+    }
+
+    /// Runs `callback` in a transaction on this connection, and again on a conflict, as
+    /// [`transaction_with_attempts`](crate::transaction_with_attempts) does on the default one.
+    ///
+    /// # Errors
+    ///
+    /// As [`transaction_with_attempts`](crate::transaction_with_attempts).
+    pub async fn transaction_with_attempts<T, F>(&self, attempts: u32, callback: F) -> laravel::Result<T>
+    where
+        F: AsyncFnOnce(&mut Transaction) -> laravel::Result<T> + Clone,
+    {
+        transaction_with_attempts_on(Some(&self.name), attempts, callback).await
     }
 }
 

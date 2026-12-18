@@ -5,14 +5,16 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use duckdb::{Config, InterruptHandle};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 
 use crate::config::ConnectionConfig;
+use crate::job::{Job, Pending, job, lock};
+use crate::writer::{Batch, Step, Writer};
 use crate::{Error, Result};
 
 /// Which threads run a piece of work.
@@ -23,23 +25,7 @@ pub(crate) enum Lane {
     Heavy,
 }
 
-type Work = Box<dyn FnOnce(&duckdb::Connection) + Send>;
-
-struct Job {
-    work: Work,
-    phase: Arc<Mutex<Phase>>,
-}
-
-/// Where a job is, so that dropping its caller interrupts only that job's query.
-enum Phase {
-    Waiting,
-    Running(Arc<InterruptHandle>),
-    /// The caller stopped waiting before the job started.
-    Abandoned,
-    Done,
-}
-
-/// The threads of one lane, fed from one queue.
+/// The threads of one lane of readers, fed from one queue.
 struct Workers {
     sender: mpsc::UnboundedSender<Job>,
     threads: Vec<JoinHandle<()>>,
@@ -54,7 +40,7 @@ pub(crate) struct Database {
 }
 
 struct Lanes {
-    writer: Workers,
+    writer: Writer,
     readers: Workers,
     heavy: Workers,
 }
@@ -70,12 +56,7 @@ impl Database {
         let readers = Workers::start("duckdb-read", &connection, config.readers.get(), &closing)?;
         let heavy = Workers::start("duckdb-heavy", &connection, config.heavy_readers.get(), &closing)?;
         // The writer keeps the first connection and the claim on the file, and closes both last.
-        let writer = Workers::spawn(
-            "duckdb-write",
-            vec![connection],
-            &Arc::new(AtomicBool::new(false)),
-            claim,
-        )?;
+        let writer = Writer::start(connection, claim, config)?;
 
         Ok(Self {
             query_timeout: config.query_timeout,
@@ -84,53 +65,66 @@ impl Database {
         })
     }
 
+    /// How long a query may wait and run.
+    pub(crate) const fn query_timeout(&self) -> Option<Duration> {
+        self.query_timeout
+    }
+
     /// Runs `work` on a thread of `lane` and returns its result. Dropping the future interrupts
-    /// the query, and so does the connection's query timeout.
+    /// the query, and so does the connection's query timeout. A write runs after the rows
+    /// appended before it are written.
     pub(crate) async fn run<T: Send + 'static>(
         &self,
         lane: Lane,
         work: impl FnOnce(&duckdb::Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        let (reply, answer) = oneshot::channel();
-        let phase = Arc::new(Mutex::new(Phase::Waiting));
-        let job = Job {
-            work: Box::new(move |connection| {
-                let _ = reply.send(work(connection));
-            }),
-            phase: Arc::clone(&phase),
-        };
-        self.send(lane, job)?;
+        let (job, pending): (Job, Pending<T>) = job(work);
+        self.with_lanes(|lanes| match lane {
+            Lane::Writer => lanes.writer.write(job),
+            Lane::Reader => lanes.readers.send(job),
+            Lane::Heavy => lanes.heavy.send(job),
+        })?;
 
-        let mut guard = CancelGuard { phase, armed: true };
-        let result = match self.query_timeout {
-            None => answer.await.map_err(|_| Error::Closed),
-            Some(timeout) => tokio::time::timeout(timeout, answer)
-                .await
-                .map_err(|_| Error::Timeout(timeout))
-                .and_then(|answer| answer.map_err(|_| Error::Closed)),
-        };
-        if !matches!(result, Err(Error::Timeout(_))) {
-            guard.armed = false;
-        }
-
-        result?
+        pending.wait(self.query_timeout).await
     }
 
-    fn send(&self, lane: Lane, job: Job) -> Result<()> {
-        let lanes = lock(&self.lanes);
-        let lanes = lanes.as_ref().ok_or(Error::Closed)?;
-        let workers = match lane {
-            Lane::Writer => &lanes.writer,
-            Lane::Reader => &lanes.readers,
-            Lane::Heavy => &lanes.heavy,
-        };
+    /// Queues rows for the writer to append.
+    pub(crate) fn append(&self, batch: Batch) -> Result<()> {
+        self.with_lanes(|lanes| lanes.writer.append(batch))
+    }
 
-        workers.sender.send(job).map_err(|_| Error::Closed)
+    /// Waits until everything queued for the writer before it is written.
+    pub(crate) async fn flush(&self) -> Result<()> {
+        let answer = self.with_lanes(|lanes| lanes.writer.flush())?;
+
+        answer.await.map_err(|_| Error::Closed)?
+    }
+
+    /// Begins a transaction on the writer, once the writes queued before it are done, and
+    /// returns the sender of its steps.
+    pub(crate) async fn begin(&self) -> Result<mpsc::UnboundedSender<Step>> {
+        let (begun, steps) = self.with_lanes(|lanes| lanes.writer.begin())?;
+        let begun = match self.query_timeout {
+            None => begun.await,
+            Some(timeout) => tokio::time::timeout(timeout, begun)
+                .await
+                .map_err(|_| Error::Timeout(timeout))?,
+        };
+        begun.map_err(|_| Error::Closed)??;
+
+        Ok(steps)
+    }
+
+    fn with_lanes<T>(&self, use_lanes: impl FnOnce(&Lanes) -> Result<T>) -> Result<T> {
+        let lanes = lock(&self.lanes);
+
+        use_lanes(lanes.as_ref().ok_or(Error::Closed)?)
     }
 
     /// Stops the readers (queued reads fail with [`Error::Closed`], running ones are
-    /// interrupted), lets the writer finish its queue, checkpoints and closes. Blocking.
-    pub(crate) fn close(&self) -> Result<()> {
+    /// interrupted), lets the writer finish its queue, write the appended rows, checkpoint and
+    /// close, for at most `timeout`. Blocking.
+    pub(crate) fn close(&self, timeout: Duration) -> Result<()> {
         let Some(lanes) = lock(&self.lanes).take() else {
             return Ok(());
         };
@@ -138,23 +132,12 @@ impl Database {
         lanes.readers.stop();
         lanes.heavy.stop();
 
-        let (reply, answer) = oneshot::channel();
-        let close = Job {
-            work: Box::new(move |connection| {
-                let _ = reply.send(checkpoint(connection));
-            }),
-            phase: Arc::new(Mutex::new(Phase::Waiting)),
-        };
-        let sent = lanes.writer.sender.send(close);
-        lanes.writer.join();
-        sent.map_err(|_| Error::Closed)?;
-
-        answer.blocking_recv().map_err(|_| Error::Closed)?
+        lanes.writer.close(timeout)
     }
 }
 
-/// A database dropped without [`Database::close`] ends its threads without a checkpoint; the
-/// next open replays the write-ahead log.
+/// A database dropped without [`Database::close`] ends its threads: the writer writes the rows
+/// appended so far, without a checkpoint, and the next open replays the write-ahead log.
 impl Drop for Database {
     fn drop(&mut self) {
         self.closing.store(true, Ordering::SeqCst);
@@ -206,53 +189,21 @@ fn connect(config: &ConnectionConfig, path: Option<&Path>) -> Result<duckdb::Con
     duckdb::Connection::open_with_flags(path, settings).map_err(|error| Error::opening(&error, path))
 }
 
-/// Writes everything in the write-ahead log into the file. A checkpoint fails while another
-/// write is active; it's tried a few times, then forced, which waits for those writes.
-fn checkpoint(connection: &duckdb::Connection) -> Result<()> {
-    for _ in 0..3 {
-        if connection.execute_batch("CHECKPOINT").is_ok() {
-            return Ok(());
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-
-    Ok(connection.execute_batch("FORCE CHECKPOINT")?)
-}
-
 impl Workers {
     /// Starts `count` threads, each with its own connection to `first`'s database.
     fn start(name: &str, first: &duckdb::Connection, count: usize, closing: &Arc<AtomicBool>) -> Result<Self> {
-        let connections = (0..count)
-            .map(|_| first.try_clone())
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-
-        Self::spawn(name, connections, closing, None)
-    }
-
-    /// Starts one thread per connection. The first thread keeps `claim` until its connection
-    /// is closed.
-    fn spawn(
-        name: &str,
-        connections: Vec<duckdb::Connection>,
-        closing: &Arc<AtomicBool>,
-        mut claim: Option<FileClaim>,
-    ) -> Result<Self> {
         let (sender, receiver) = mpsc::unbounded_channel::<Job>();
         let receiver = Arc::new(Mutex::new(receiver));
-        let mut threads = Vec::with_capacity(connections.len());
-        let mut interrupts = Vec::with_capacity(connections.len());
-        for (number, connection) in connections.into_iter().enumerate() {
+        let mut threads = Vec::with_capacity(count);
+        let mut interrupts = Vec::with_capacity(count);
+        for number in 0..count {
+            let connection = first.try_clone()?;
             interrupts.push(connection.interrupt_handle());
             let receiver = Arc::clone(&receiver);
             let closing = Arc::clone(closing);
-            let claim = claim.take();
             let thread = std::thread::Builder::new()
                 .name(format!("{name}-{number}"))
-                .spawn(move || {
-                    work_loop(&connection, &receiver, &closing);
-                    drop(connection);
-                    drop(claim);
-                })
+                .spawn(move || work_loop(&connection, &receiver, &closing))
                 .map_err(|error| Error::Query(format!("a DuckDB thread didn't start: {error}")))?;
             threads.push(thread);
         }
@@ -264,15 +215,15 @@ impl Workers {
         })
     }
 
+    fn send(&self, job: Job) -> Result<()> {
+        self.sender.send(job).map_err(|_| Error::Closed)
+    }
+
     /// Ends the threads: queued jobs are dropped and running queries interrupted.
     fn stop(self) {
         for interrupt in &self.interrupts {
             interrupt.interrupt();
         }
-        self.join();
-    }
-
-    fn join(self) {
         drop(self.sender);
         for thread in self.threads {
             let _ = thread.join();
@@ -290,63 +241,6 @@ fn work_loop(connection: &duckdb::Connection, receiver: &Mutex<mpsc::UnboundedRe
         if closing.load(Ordering::SeqCst) {
             continue;
         }
-        if !start(&job.phase, &interrupt) {
-            continue;
-        }
-        (job.work)(connection);
-        *lock(&job.phase) = Phase::Done;
-    }
-}
-
-/// Marks the job running; `false` when its caller already stopped waiting.
-fn start(phase: &Mutex<Phase>, interrupt: &Arc<InterruptHandle>) -> bool {
-    let mut phase = lock(phase);
-    if matches!(*phase, Phase::Abandoned) {
-        return false;
-    }
-    *phase = Phase::Running(Arc::clone(interrupt));
-
-    true
-}
-
-/// Interrupts the job's query when its caller stops waiting for the answer. DuckDB ignores an
-/// interrupt that comes after the query ended, so a late one can't hit the thread's next job.
-struct CancelGuard {
-    phase: Arc<Mutex<Phase>>,
-    armed: bool,
-}
-
-impl Drop for CancelGuard {
-    fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        let mut phase = lock(&self.phase);
-        match &*phase {
-            Phase::Waiting => *phase = Phase::Abandoned,
-            Phase::Running(interrupt) => interrupt.interrupt(),
-            Phase::Abandoned | Phase::Done => {}
-        }
-    }
-}
-
-/// Locks `mutex`; a thread that panicked while holding it left nothing half-written.
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-#[cfg(test)]
-mod tests {
-    /// The cancel guard may interrupt just after its query ended. That must not reach the
-    /// thread's next query.
-    #[test]
-    fn an_interrupt_between_queries_does_not_reach_the_next_query() {
-        let connection = duckdb::Connection::open_in_memory().expect("DuckDB opens");
-        let mut statement = connection.prepare("SELECT 1").expect("the SQL prepares");
-
-        connection.interrupt_handle().interrupt();
-        let next = statement.query_row([], |row| row.get::<_, i32>(0));
-
-        assert_eq!(next.ok(), Some(1));
+        job.run(connection, &interrupt);
     }
 }

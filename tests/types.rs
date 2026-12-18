@@ -12,7 +12,7 @@ struct Payload {
     tags: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, duck::FromRow)]
+#[derive(Debug, Clone, PartialEq, duck::FromRow, duck::IntoRow)]
 struct Everything {
     tiny: i8,
     small: i16,
@@ -36,8 +36,7 @@ struct Everything {
     missing: Option<String>,
 }
 
-#[laravel::test(app = common::memory)]
-async fn every_type_round_trips_through_a_table() {
+async fn everything_table() {
     duck::query!(
         "CREATE TABLE everything (
             tiny TINYINT, small SMALLINT, int INTEGER, big BIGINT, huge HUGEINT, ubig UBIGINT,
@@ -49,7 +48,10 @@ async fn every_type_round_trips_through_a_table() {
     .statement()
     .await
     .unwrap();
-    let row = Everything {
+}
+
+fn everything() -> Everything {
+    Everything {
         tiny: -8,
         small: -16_000,
         int: -2_000_000_000,
@@ -72,7 +74,13 @@ async fn every_type_round_trips_through_a_table() {
             tags: vec!["x".into()],
         },
         missing: None,
-    };
+    }
+}
+
+#[laravel::test(app = common::memory)]
+async fn every_type_round_trips_through_a_table() {
+    everything_table().await;
+    let row = everything();
     let r = row.clone();
     let payload = Json(r.payload);
 
@@ -92,6 +100,64 @@ async fn every_type_round_trips_through_a_table() {
         .unwrap();
 
     assert_eq!(read, Some(row));
+}
+
+#[laravel::test(app = common::memory)]
+async fn every_type_round_trips_through_an_append() {
+    everything_table().await;
+    let row = everything();
+    let with_values = Everything {
+        missing: Some("here".into()),
+        ..everything()
+    };
+
+    duck::append("everything", [&row, &with_values]).await.unwrap();
+    duck::flush().await.unwrap();
+    let read = duck::query!("SELECT * FROM everything ORDER BY missing NULLS FIRST")
+        .select_as::<Everything>()
+        .await
+        .unwrap();
+
+    assert_eq!(read, [row, with_values]);
+}
+
+#[derive(Debug, PartialEq, duck::FromRow, duck::IntoRow)]
+struct Tagged {
+    name: String,
+    #[db(json)]
+    tags: Option<Vec<String>>,
+}
+
+#[laravel::test(app = common::memory)]
+async fn an_absent_json_field_appends_as_null() {
+    duck::query!("CREATE TABLE tagged (name VARCHAR, tags JSON)")
+        .statement()
+        .await
+        .unwrap();
+    let rows = [
+        Tagged {
+            name: "none".into(),
+            tags: None,
+        },
+        Tagged {
+            name: "some".into(),
+            tags: Some(vec!["a".into()]),
+        },
+    ];
+
+    duck::append("tagged", &rows).await.unwrap();
+    duck::flush().await.unwrap();
+    let nulls = duck::query!("SELECT count(*) FROM tagged WHERE tags IS NULL")
+        .scalar::<i64>()
+        .await
+        .unwrap();
+    let read = duck::query!("SELECT * FROM tagged ORDER BY name")
+        .select_as::<Tagged>()
+        .await
+        .unwrap();
+
+    assert_eq!(nulls, Some(1));
+    assert_eq!(read, rows);
 }
 
 #[laravel::test(app = common::memory)]

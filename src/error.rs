@@ -22,12 +22,27 @@ pub enum Error {
         /// The file.
         path: PathBuf,
     },
-    /// The query didn't finish within the connection's `query_timeout`, and was cancelled.
+    /// The work didn't finish in time and was cancelled: a query within the connection's
+    /// `query_timeout`, or closing within the server's `shutdown_timeout`.
     Timeout(Duration),
     /// The query was cancelled while it ran, such as when the connection closed.
     Cancelled,
     /// The connection is closed: the application is stopping.
     Closed,
+    /// Another transaction changed the same rows and hasn't committed yet, so DuckDB refused this
+    /// change. Running the transaction again usually succeeds;
+    /// [`transaction_with_attempts`](crate::transaction_with_attempts) does that by itself. Holds
+    /// DuckDB's message.
+    Conflict(String),
+    /// A transaction started inside another one on the same connection. DuckDB has no
+    /// savepoints, so a transaction can't nest.
+    NestedTransaction,
+    /// The rows didn't fit in the connection's append queue: the writer is behind. Nothing of the
+    /// batch was queued. The queue holds `queue_rows` rows (`DUCKDB_QUEUE_ROWS`).
+    QueueFull {
+        /// How many rows the queue holds.
+        capacity: usize,
+    },
     /// No connection has this name in [`DuckDbConfig`](crate::DuckDbConfig).
     UnknownConnection(String),
     /// A column is missing or its value doesn't read as the type asked for.
@@ -72,11 +87,20 @@ fn lock_holder(message: &str) -> Option<u32> {
     pid.trim().parse().ok()
 }
 
+/// DuckDB's messages for a write-write conflict: `Conflict on update!`, `Conflict on tuple
+/// deletion!` and `Catalog write-write conflict on ...`.
+fn is_conflict(message: &str) -> bool {
+    message.contains("Conflict on ") || message.contains("write-write conflict")
+}
+
 impl From<duckdb::Error> for Error {
     fn from(error: duckdb::Error) -> Self {
         let message = error.to_string();
         if message.starts_with("INTERRUPT Error") {
             return Self::Cancelled;
+        }
+        if is_conflict(&message) {
+            return Self::Conflict(message);
         }
 
         Self::Query(message)
@@ -96,9 +120,17 @@ impl fmt::Display for Error {
                 "the DuckDB file {} is open in another process; run this in that process",
                 path.display()
             ),
-            Self::Timeout(after) => write!(f, "the DuckDB query didn't finish in {after:?} and was cancelled"),
+            Self::Timeout(after) => write!(f, "the DuckDB work didn't finish in {after:?} and was cancelled"),
             Self::Cancelled => f.write_str("the DuckDB query was cancelled"),
             Self::Closed => f.write_str("the DuckDB connection is closed"),
+            Self::Conflict(message) => write!(f, "another DuckDB transaction changed the same rows: {message}"),
+            Self::NestedTransaction => {
+                f.write_str("a DuckDB transaction can't start inside another on the same connection")
+            }
+            Self::QueueFull { capacity } => write!(
+                f,
+                "the DuckDB append queue is full ({capacity} rows): the writer is behind, and the rows weren't queued"
+            ),
             Self::UnknownConnection(name) => write!(f, "there's no DuckDB connection named `{name}`"),
             Self::Decode { column, message } => write!(f, "the DuckDB column `{column}` can't be read: {message}"),
             Self::Query(message) => f.write_str(message),
@@ -119,5 +151,17 @@ mod tests {
 
         assert_eq!(lock_holder(message), Some(750_187));
         assert_eq!(lock_holder("Conflicting lock is held in /srv/app by user www"), None);
+    }
+
+    #[test]
+    fn write_write_conflicts_are_told_apart_from_other_errors() {
+        assert!(is_conflict("TransactionContext Error: Conflict on update!"));
+        assert!(is_conflict("TransactionContext Error: Conflict on tuple deletion!"));
+        assert!(is_conflict(
+            "TransactionContext Error: Catalog write-write conflict on create with \"t\""
+        ));
+        assert!(!is_conflict(
+            "Constraint Error: PRIMARY KEY or UNIQUE constraint violation: duplicate key \"5\""
+        ));
     }
 }
