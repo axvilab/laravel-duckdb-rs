@@ -6,7 +6,7 @@ use std::path::Path;
 
 use laravel::foundation::ApplicationBuilder;
 use laravel::testing::prelude::*;
-use laravel_duckdb::{self as duck, ConnectionConfig, DuckDbConfig, Query, RegistersDuckDb};
+use laravel_duckdb::{self as duck, ConnectionConfig, DuckDb, DuckDbConfig, Query, RegistersDuckDb};
 
 /// A query that runs for minutes, until it's cancelled.
 pub fn slow() -> Query<'static> {
@@ -20,9 +20,18 @@ pub fn slow_write() -> Query<'static> {
 
 /// A test application whose DuckDB settings come from `envs`.
 pub fn configure<const N: usize>(envs: [(&str, &str); N]) -> ApplicationBuilder {
+    configure_with(envs, |_| {})
+}
+
+/// A test application whose DuckDB settings come from `envs`, and which registers on DuckDB what
+/// `configure` does.
+pub fn configure_with<const N: usize>(
+    envs: [(&str, &str); N],
+    configure: impl FnOnce(&mut DuckDb) + 'static,
+) -> ApplicationBuilder {
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
-        .duckdb()
+        .duckdb(configure)
         .with_envs([("DUCKDB_THREADS", "2")])
         .with_envs(envs)
 }

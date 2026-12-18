@@ -285,6 +285,11 @@ pub struct Connection {
 }
 
 impl Connection {
+    /// The connection named `name`, which the caller knows is configured.
+    pub(crate) fn named(name: &str) -> Self {
+        Self { name: name.to_owned() }
+    }
+
     /// The connection's name.
     #[must_use]
     pub fn name(&self) -> &str {

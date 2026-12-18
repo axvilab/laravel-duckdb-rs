@@ -24,6 +24,12 @@
 //! Add it to the application with [`RegistersDuckDb::duckdb`], and set `DUCKDB_PATH`
 //! ([`DuckDbConfig`] lists every setting).
 //!
+//! # Migrations
+//!
+//! [`migrations!`] compiles a directory of migrations into the binary. They run forward, in name
+//! order, on the default connection as it opens, before its first query, and the
+//! `duckdb:migrate` commands run them by hand.
+//!
 //! # One process owns the file
 //!
 //! DuckDB lets one process at a time open a database file. In a Laravel Rust application that
@@ -49,21 +55,26 @@
 
 mod app;
 mod append;
+mod commands;
 mod config;
 mod database;
 mod error;
 mod job;
 mod manager;
+mod migrations;
 mod query;
 mod row;
 mod transaction;
 mod value;
 mod writer;
 
-pub use crate::app::{RegistersDuckDb, close, is_owner};
+pub use crate::app::{DuckDb, DuckDbRegistrar, RegistersDuckDb, close, is_owner};
 pub use crate::append::{IntoRow, append, flush};
 pub use crate::config::{AccessMode, ConnectionConfig, DuckDbConfig, MemoryLimit, Storage};
 pub use crate::error::{Error, Result};
+pub use crate::migrations::Migrations;
+#[doc(hidden)]
+pub use crate::migrations::{Migration as __Migration, Step as __Step, StepFuture as __StepFuture};
 pub use crate::query::{Connection, Query, connection};
 pub use crate::row::{ColumnIndex, FromRow, Row};
 pub use crate::transaction::{Transaction, transaction, transaction_with_attempts};
@@ -105,3 +116,39 @@ pub use laravel_duckdb_macros::IntoRow;
 /// # }
 /// ```
 pub use laravel_duckdb_macros::query;
+
+/// Compiles a directory of DuckDB migrations into the binary, and defines a function that
+/// returns them as [`Migrations`], in the shape of Laravel Rust's `laravel::db::migrations!`.
+///
+/// ```ignore
+/// laravel_duckdb::migrations!(fn duck_migrations = "database/duckdb");
+///
+/// Application::configure().duckdb(|duck| {
+///     duck.migrations(duck_migrations());
+/// })
+/// ```
+///
+/// The path is relative to the crate's `Cargo.toml`. Each `.rs` file directly in the directory
+/// is a migration, named by its file name without `.rs`; they run in name order, so
+/// `make:duckdb-migration` starts each name with the time. A migration has one `migrate`
+/// function, which runs in a transaction with its record in the `duckdb_migrations` table:
+///
+/// ```ignore
+/// // database/duckdb/2026_12_18_120000_create_page_views_table.rs
+/// use laravel_duckdb as duck;
+///
+/// pub async fn migrate(tx: &mut duck::Transaction) -> laravel::Result<()> {
+///     duck::query!(tx, "CREATE TABLE page_views (path VARCHAR NOT NULL, viewed_at TIMESTAMP NOT NULL)")
+///         .statement()
+///         .await?;
+///
+///     Ok(())
+/// }
+/// ```
+///
+/// A `migrate` that takes `&duck::Connection` instead runs without a transaction, and is recorded
+/// once it returns `Ok`; when it fails halfway, the next run starts it from the top again.
+///
+/// Migrations only run forward: there's no `down`. Add the directory to `build.rs`, so a new
+/// file rebuilds the crate: `println!("cargo::rerun-if-changed=database/duckdb");`.
+pub use laravel_duckdb_macros::migrations;

@@ -85,6 +85,14 @@ impl Transaction {
         Query::in_transaction(self.link.clone())
     }
 
+    /// Runs `work` inside the transaction.
+    pub(crate) async fn run<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&duckdb::Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        self.link.run(work).await
+    }
+
     async fn end(self, outcome: Outcome) -> Result<()> {
         let (reply, answer) = oneshot::channel();
         self.link
@@ -161,7 +169,8 @@ where
     }
 }
 
-async fn run_once<T, F>(database: Arc<Database>, callback: F) -> laravel::Result<T>
+/// Runs `callback` in one transaction on `database`, committing on `Ok`.
+pub(crate) async fn run_once<T, F>(database: Arc<Database>, callback: F) -> laravel::Result<T>
 where
     F: AsyncFnOnce(&mut Transaction) -> laravel::Result<T>,
 {

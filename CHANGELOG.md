@@ -8,9 +8,21 @@ All notable changes to this package are documented here. The format follows
 
 ### Added
 
-- `Application::configure().duckdb()` reads `DuckDbConfig` from `DUCKDB_*` variables and makes the
-  server the process that owns the DuckDB files: it opens them as it starts, and checkpoints and
-  closes them as it stops.
+- `Application::configure().duckdb(|duck| ..)` reads `DuckDbConfig` from `DUCKDB_*` variables and
+  makes the server the process that owns the DuckDB files: it opens them as it starts, and
+  checkpoints and closes them as it stops.
+- `laravel_duckdb::migrations!(fn duck_migrations = "database/duckdb")` and `Migrations`:
+  migrations compiled into the binary, with `migrate(tx: &mut duck::Transaction)` in a
+  transaction or `migrate(db: &duck::Connection)` without one, forward only, in name order,
+  recorded with a batch number in the `duckdb_migrations` table. Registered with
+  `duck.migrations(..)` on the `DuckDb` builder, or from a package with
+  `DuckDbRegistrar::duckdb()`; duplicate names stop the application from starting.
+- The default connection runs its pending migrations as it opens, before its first query, in
+  whichever process opens it; a failed migration is `duck::Error::Migration` and runs again on
+  the next open.
+- `duckdb:migrate` and `duckdb:migrate:fresh`, which ask first in production unless `--force`,
+  `duckdb:migrate:status`, and `make:duckdb-migration` with `--create` and `--table`. A command
+  stopped by the server's lock prints the server's PID and what to do.
 - `DuckDbConfig` with named connections (`add_connection`), and `ConnectionConfig` with the file or
   memory, `AccessMode`, reader threads, DuckDB threads, `MemoryLimit` and a query timeout.
 - `duck::query!` with `{value}` and `{...values}` bindings, and `select`, `select_one`, `select_as`,
@@ -31,7 +43,7 @@ All notable changes to this package are documented here. The format follows
 - `Connection::append`, `flush`, `transaction` and `transaction_with_attempts` for named
   connections.
 - `duck::Error`, with `Locked { pid, path }` when another process holds the file, `Conflict`,
-  `NestedTransaction` and `QueueFull`.
+  `NestedTransaction`, `QueueFull`, `Migration` and `DuplicateMigrations`.
 - `duck::is_owner()` and `duck::close()`. Closing writes the appended rows and checkpoints within
   the server's `shutdown_timeout`, then drops what's left and logs it.
 - While another process holds the file, the server logs it once and then once an hour, not on

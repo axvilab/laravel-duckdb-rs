@@ -43,6 +43,17 @@ pub enum Error {
         /// How many rows the queue holds.
         capacity: usize,
     },
+    /// A migration failed, so the database didn't open. A migration that takes a transaction
+    /// rolled back; the migrations before it stay applied. The next open runs it again.
+    Migration {
+        /// The migration's name: its file name without `.rs`.
+        name: String,
+        /// The migration's error.
+        message: String,
+    },
+    /// Migrations with these names are registered more than once, so the application doesn't
+    /// start.
+    DuplicateMigrations(Vec<String>),
     /// No connection has this name in [`DuckDbConfig`](crate::DuckDbConfig).
     UnknownConnection(String),
     /// A column is missing or its value doesn't read as the type asked for.
@@ -130,6 +141,12 @@ impl fmt::Display for Error {
             Self::QueueFull { capacity } => write!(
                 f,
                 "the DuckDB append queue is full ({capacity} rows): the writer is behind, and the rows weren't queued"
+            ),
+            Self::Migration { name, message } => write!(f, "the DuckDB migration `{name}` failed: {message}"),
+            Self::DuplicateMigrations(names) => write!(
+                f,
+                "DuckDB migrations are registered more than once: `{}`",
+                names.join("`, `")
             ),
             Self::UnknownConnection(name) => write!(f, "there's no DuckDB connection named `{name}`"),
             Self::Decode { column, message } => write!(f, "the DuckDB column `{column}` can't be read: {message}"),

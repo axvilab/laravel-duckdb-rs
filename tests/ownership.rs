@@ -1,12 +1,9 @@
 mod common;
+mod hold;
 
-use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 
 use laravel_duckdb::{self as duck, Error};
-
-const HOLD_PATH: &str = "LARAVEL_DUCKDB_TEST_HOLD";
 
 fn wal(path: &Path) -> PathBuf {
     let mut wal = path.as_os_str().to_owned();
@@ -18,57 +15,11 @@ fn wal_size(path: &Path) -> u64 {
     std::fs::metadata(wal(path)).map_or(0, |metadata| metadata.len())
 }
 
-/// Not a test of its own: the process that [`a_second_process_gets_the_lock_holders_pid`] starts
-/// to hold the file. It holds it until its stdin closes.
-#[laravel::test]
-#[ignore = "run by another test as a second process"]
-async fn hold_the_file_for_another_process() {
-    let Ok(path) = std::env::var(HOLD_PATH) else {
-        return;
-    };
-    let app = common::file(Path::new(&path));
-    app.scope(async || {
-        duck::query!("CREATE TABLE IF NOT EXISTS held (x INTEGER)")
-            .statement()
-            .await
-            .unwrap();
-        println!("holding");
-        let _ = std::io::stdin().read_to_end(&mut Vec::new());
-        duck::close().await.unwrap();
-    })
-    .await;
-}
-
-/// Starts this test binary again, holding `path`, and waits until it does.
-fn hold(path: &Path) -> Child {
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "hold_the_file_for_another_process",
-            "--exact",
-            "--ignored",
-            "--nocapture",
-        ])
-        .env(HOLD_PATH, path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-    assert!(
-        lines.any(|line| line.is_ok_and(|line| line.contains("holding"))),
-        "the second process ended before it held the file"
-    );
-    // Read the rest of its output, so it can still write its test summary.
-    std::thread::spawn(move || lines.for_each(drop));
-
-    child
-}
-
 #[laravel::test]
 async fn a_second_process_gets_the_lock_holders_pid() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("held.duckdb");
-    let mut holder = hold(&path);
+    let mut holder = hold::hold(&path);
     let app = common::file(&path);
 
     let (locked, owner_while_held) = app

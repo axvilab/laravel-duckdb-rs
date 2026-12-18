@@ -1,10 +1,11 @@
 //! The macros of `laravel-duckdb`. Use them through that crate, which re-exports and documents
-//! them: `laravel_duckdb::query!`, `#[derive(laravel_duckdb::FromRow)]` and
-//! `#[derive(laravel_duckdb::IntoRow)]`.
+//! them: `laravel_duckdb::query!`, `laravel_duckdb::migrations!`, `#[derive(laravel_duckdb::FromRow)]`
+//! and `#[derive(laravel_duckdb::IntoRow)]`.
 
 mod fields;
 mod from_row;
 mod into_row;
+mod migrations;
 mod query;
 
 use proc_macro::TokenStream;
@@ -33,6 +34,15 @@ pub fn into_row(input: TokenStream) -> TokenStream {
 pub fn query(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as query::Input);
     query::expand(&input)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+/// Compiles a directory of DuckDB migrations into the binary. See `laravel_duckdb::migrations!`.
+#[proc_macro]
+pub fn migrations(input: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(input as migrations::Input);
+    migrations::expand(input)
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
 }

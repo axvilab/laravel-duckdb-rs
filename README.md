@@ -34,6 +34,8 @@ let hits = duck::query!("SELECT path, count(*) AS hits FROM events WHERE created
 - A query stops in DuckDB when its request goes away, or after `DUCKDB_QUERY_TIMEOUT`
 - The server owns the file: it opens it as it starts, and writes the appended rows and
   checkpoints it as it stops; another process gets `duck::Error::Locked` with the server's PID
+- Migrations compiled into the binary, run forward in name order as the database opens, and
+  `duckdb:migrate`, `duckdb:migrate:status`, `duckdb:migrate:fresh` and `make:duckdb-migration`
 - Files and `:memory:` databases, and named connections
 
 ## Installation
@@ -45,12 +47,22 @@ laravel-duckdb = "0.1"
 
 DuckDB is compiled from source into your binary, so the first build takes a few minutes.
 
-Add it in `src/app.rs`:
+Add it in `src/app.rs`, with the migrations in `database/duckdb`:
 
 ```rust
 use laravel_duckdb::RegistersDuckDb;
 
-Application::configure().duckdb()
+laravel_duckdb::migrations!(fn duck_migrations = "database/duckdb");
+
+Application::configure().duckdb(|duck| {
+    duck.migrations(duck_migrations());
+})
+```
+
+and watch that directory in `build.rs`, so a new migration rebuilds the application:
+
+```rust
+println!("cargo::rerun-if-changed=database/duckdb");
 ```
 
 and point it at a file in `.env`:
@@ -76,7 +88,7 @@ More files are named connections:
 ```rust
 use laravel_duckdb::{ConnectionConfig, DuckDbConfig};
 
-Application::configure().duckdb().with_config(|config, _| {
+Application::configure().duckdb(|_| {}).with_config(|config, _| {
     config
         .section_mut::<DuckDbConfig>()
         .add_connection("archive", ConnectionConfig::file("storage/app/archive.duckdb"));
@@ -89,16 +101,77 @@ let count = duck::query!(duck::connection("archive")?, "SELECT count(*) FROM eve
     .await?;
 ```
 
+## Migrations
+
+```shell
+laravel make:duckdb-migration create_page_views_table
+```
+
+writes `database/duckdb/2026_12_18_120000_create_page_views_table.rs`, named by the current UTC
+time so migrations run in the order they're made. Edit it:
+
+```rust
+use laravel_duckdb as duck;
+
+pub async fn migrate(tx: &mut duck::Transaction) -> laravel::Result<()> {
+    duck::query!(tx, "CREATE TABLE page_views (path VARCHAR NOT NULL, viewed_at TIMESTAMP NOT NULL)")
+        .statement()
+        .await?;
+
+    Ok(())
+}
+```
+
+The migration and its row in the `duckdb_migrations` table commit together; on an error, both
+roll back. A `migrate(db: &duck::Connection)` runs without a transaction, for work that commits
+in steps; it's recorded once it returns `Ok`, so write it to run again from the top. Migrations
+only run forward: to undo one, add another.
+
+They run on the default connection, by themselves: when the server opens the file as it starts,
+and when any process opens it first, before its first query. Each run records its migrations
+under one batch number. When one fails, the file doesn't open: queries return
+`duck::Error::Migration` with its name and error, the migrations before it stay applied, and the
+next open runs it again. The server tries again every minute.
+
+The commands work on the file when no server holds it:
+
+| Command | |
+| --- | --- |
+| `duckdb:migrate` | runs the pending migrations and lists them |
+| `duckdb:migrate:status` | lists every migration, its batch and whether it ran, without running any |
+| `duckdb:migrate:fresh` | drops every table, view, macro, sequence, type and schema, then runs every migration |
+| `make:duckdb-migration` | writes a new migration; `--create=TABLE` or `--table=TABLE` names the table |
+
+With `APP_ENV=production`, `duckdb:migrate` and `duckdb:migrate:fresh` ask first; `--force`
+runs them without asking. While the server holds the file, they print `duck::Error::Locked`
+with its PID: restarting the server runs the pending migrations.
+
+A package registers its own migrations in its service provider. They run with the
+application's, in name order, and two migrations with the same name stop the application from
+starting:
+
+```rust
+use laravel_duckdb::DuckDbRegistrar;
+
+laravel_duckdb::migrations!(fn migrations = "database/duckdb");
+
+impl ServiceProvider for StatsServiceProvider {
+    fn register(&self, app: &mut Registrar) {
+        app.duckdb().migrations(migrations());
+    }
+}
+```
+
 ## Fast inserts
 
 ```rust
 #[derive(duck::IntoRow)]
 struct PageView {
     path: String,
-    at: jiff::Timestamp,
+    viewed_at: jiff::Timestamp,
 }
 
-duck::append("page_views", [PageView { path, at: jiff::Timestamp::now() }]).await?;
+duck::append("page_views", [PageView { path, viewed_at: jiff::Timestamp::now() }]).await?;
 ```
 
 `duck::append` queues the rows and returns; it doesn't wait for the disk. The writer writes them
