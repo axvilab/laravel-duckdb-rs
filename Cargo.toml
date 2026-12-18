@@ -1,0 +1,41 @@
+[workspace]
+members = ["macros"]
+
+[package]
+name = "laravel-duckdb"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT OR Apache-2.0"
+description = "DuckDB for Laravel Rust: queries, typed rows and one process that owns the file"
+repository = "https://github.com/axvilab/laravel-duckdb-rs"
+documentation = "https://docs.rs/laravel-duckdb"
+readme = "README.md"
+keywords = ["laravel", "duckdb", "analytics", "database", "olap"]
+categories = ["database", "web-programming"]
+include = ["src/**", "Cargo.toml", "README.md", "LICENSE-MIT", "LICENSE-APACHE", "CHANGELOG.md"]
+
+[dependencies]
+laravel-duckdb-macros = { version = "=0.1.0", path = "macros" }
+laravel-rust = { version = "0.4", default-features = false }
+duckdb = { version = "~1.20001.0", features = ["bundled", "json"] }
+tokio = { version = "1", features = ["sync", "time", "rt"] }
+jiff = "1"
+uuid = "1"
+serde = "1"
+serde_json = "1"
+
+[dev-dependencies]
+laravel-rust = { version = "0.4", default-features = false }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+jiff = "1"
+uuid = "1"
+tempfile = "3"
+
+# DuckDB is C++ compiled from source: without optimisations the tests crawl, and its debug info
+# takes gigabytes.
+[profile.dev.package.libduckdb-sys]
+opt-level = 3
+debug = false

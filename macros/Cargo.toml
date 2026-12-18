@@ -1,0 +1,20 @@
+[package]
+name = "laravel-duckdb-macros"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT OR Apache-2.0"
+description = "The macros of laravel-duckdb"
+repository = "https://github.com/axvilab/laravel-duckdb-rs"
+documentation = "https://docs.rs/laravel-duckdb"
+keywords = ["laravel", "duckdb", "derive"]
+categories = ["database"]
+include = ["src/**", "Cargo.toml", "LICENSE-MIT", "LICENSE-APACHE"]
+
+[lib]
+proc-macro = true
+
+[dependencies]
+syn = { version = "2", features = ["full"] }
+quote = "1"
+proc-macro2 = "1"

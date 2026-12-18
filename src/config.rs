@@ -1,0 +1,357 @@
+//! The `DuckDbConfig` section: the named DuckDB connections and their settings.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::num::NonZeroUsize;
+use std::path::PathBuf;
+use std::str::FromStr;
+use std::time::Duration;
+
+use laravel::config::Env;
+
+/// The name of the connection that [`DuckDbConfig::from_env`] reads from `DUCKDB_*` variables.
+pub(crate) const DEFAULT_CONNECTION: &str = "default";
+
+/// The DuckDB connections of the application.
+///
+/// [`from_env`](Self::from_env) reads the default connection from the environment:
+///
+/// | Variable | Default | Meaning |
+/// | --- | --- | --- |
+/// | `DUCKDB_PATH` | `storage/app/database.duckdb` | the database file, relative to the application's root, or `:memory:` |
+/// | `DUCKDB_READERS` | `4` | threads that run quick reads |
+/// | `DUCKDB_HEAVY_READERS` | `2` | threads that run [`heavy`](crate::Query::heavy) reads |
+/// | `DUCKDB_THREADS` | DuckDB's own (one per core) | threads DuckDB may use for one query |
+/// | `DUCKDB_MEMORY_LIMIT` | DuckDB's own (80% of RAM) | most memory DuckDB may use, such as `4GB` or `512MB` |
+/// | `DUCKDB_QUERY_TIMEOUT` | none | longest a query may wait and run, in whole seconds |
+///
+/// Add more connections in `with_config`:
+///
+/// ```no_run
+/// # use laravel::Application;
+/// use laravel_duckdb::{ConnectionConfig, DuckDbConfig, MemoryLimit};
+///
+/// # let _ =
+/// Application::configure().with_config(|config, _| {
+///     config.section_mut::<DuckDbConfig>().add_connection(
+///         "archive",
+///         ConnectionConfig::file("storage/app/archive.duckdb").memory_limit(MemoryLimit::gigabytes(1)),
+///     );
+/// })
+/// # ;
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DuckDbConfig {
+    /// The connection `duck::query!` uses when it names none.
+    pub default: String,
+    /// Every connection, by name.
+    pub connections: BTreeMap<String, ConnectionConfig>,
+}
+
+impl Default for DuckDbConfig {
+    fn default() -> Self {
+        let mut config = Self {
+            default: DEFAULT_CONNECTION.to_owned(),
+            connections: BTreeMap::new(),
+        };
+        config.add_connection(DEFAULT_CONNECTION, ConnectionConfig::default());
+
+        config
+    }
+}
+
+impl DuckDbConfig {
+    /// The default connection, with the settings the environment sets.
+    ///
+    /// An invalid value is recorded in `env`, and stops the application from starting.
+    #[must_use]
+    pub fn from_env(env: &Env) -> Self {
+        let mut config = Self::default();
+        config
+            .connections
+            .insert(DEFAULT_CONNECTION.to_owned(), ConnectionConfig::from_env(env));
+
+        config
+    }
+
+    /// Adds the connection `name`, or replaces the one with that name.
+    pub fn add_connection(&mut self, name: impl Into<String>, connection: ConnectionConfig) -> &mut Self {
+        self.connections.insert(name.into(), connection);
+
+        self
+    }
+}
+
+/// Where one DuckDB database lives and how it runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectionConfig {
+    /// The database file, or memory.
+    pub storage: Storage,
+    /// Whether the connection may write.
+    pub access_mode: AccessMode,
+    /// Threads that run quick reads.
+    pub readers: NonZeroUsize,
+    /// Threads that run [`heavy`](crate::Query::heavy) reads, so a slow report never holds up a
+    /// quick read.
+    pub heavy_readers: NonZeroUsize,
+    /// Threads DuckDB may use for one query; `None` leaves DuckDB's own choice.
+    pub threads: Option<NonZeroUsize>,
+    /// Most memory DuckDB may use; `None` leaves DuckDB's own limit.
+    pub memory_limit: Option<MemoryLimit>,
+    /// Longest a query may wait and run before it's cancelled; `None` for no limit.
+    pub query_timeout: Option<Duration>,
+}
+
+impl Default for ConnectionConfig {
+    fn default() -> Self {
+        Self::file("storage/app/database.duckdb")
+    }
+}
+
+impl ConnectionConfig {
+    /// A database in `path`. A relative path starts at the application's root. DuckDB creates
+    /// the file on first use when its folder exists.
+    #[must_use]
+    pub fn file(path: impl Into<PathBuf>) -> Self {
+        Self::new(Storage::File(path.into()))
+    }
+
+    /// A database that lives in memory and is gone when the application stops.
+    #[must_use]
+    pub fn memory() -> Self {
+        Self::new(Storage::Memory)
+    }
+
+    const fn new(storage: Storage) -> Self {
+        Self {
+            storage,
+            access_mode: AccessMode::ReadWrite,
+            readers: NonZeroUsize::MIN.saturating_add(3),
+            heavy_readers: NonZeroUsize::MIN.saturating_add(1),
+            threads: None,
+            memory_limit: None,
+            query_timeout: None,
+        }
+    }
+
+    fn from_env(env: &Env) -> Self {
+        let defaults = Self::default();
+        let storage = env.get::<Storage>("DUCKDB_PATH").unwrap_or(defaults.storage);
+        let query_timeout = env.get::<u64>("DUCKDB_QUERY_TIMEOUT").map(Duration::from_secs);
+
+        Self {
+            storage,
+            access_mode: defaults.access_mode,
+            readers: env.get("DUCKDB_READERS").unwrap_or(defaults.readers),
+            heavy_readers: env.get("DUCKDB_HEAVY_READERS").unwrap_or(defaults.heavy_readers),
+            threads: env.get("DUCKDB_THREADS"),
+            memory_limit: env.get("DUCKDB_MEMORY_LIMIT"),
+            query_timeout,
+        }
+    }
+
+    /// Opens the database for reading only, or for reading and writing.
+    #[must_use]
+    pub const fn access_mode(mut self, mode: AccessMode) -> Self {
+        self.access_mode = mode;
+
+        self
+    }
+
+    /// Runs quick reads on `readers` threads.
+    #[must_use]
+    pub const fn readers(mut self, readers: NonZeroUsize) -> Self {
+        self.readers = readers;
+
+        self
+    }
+
+    /// Runs [`heavy`](crate::Query::heavy) reads on `readers` threads of their own.
+    #[must_use]
+    pub const fn heavy_readers(mut self, readers: NonZeroUsize) -> Self {
+        self.heavy_readers = readers;
+
+        self
+    }
+
+    /// Lets DuckDB use `threads` threads for one query.
+    #[must_use]
+    pub const fn threads(mut self, threads: NonZeroUsize) -> Self {
+        self.threads = Some(threads);
+
+        self
+    }
+
+    /// Caps the memory DuckDB may use.
+    #[must_use]
+    pub const fn memory_limit(mut self, limit: MemoryLimit) -> Self {
+        self.memory_limit = Some(limit);
+
+        self
+    }
+
+    /// Cancels a query that hasn't finished `timeout` after it was sent, waiting included.
+    #[must_use]
+    pub const fn query_timeout(mut self, timeout: Duration) -> Self {
+        self.query_timeout = Some(timeout);
+
+        self
+    }
+}
+
+/// Where a database lives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Storage {
+    /// A file, relative to the application's root unless absolute.
+    File(PathBuf),
+    /// Memory: written as `:memory:` in `DUCKDB_PATH`.
+    Memory,
+}
+
+impl FromStr for Storage {
+    type Err = std::convert::Infallible;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        if value == ":memory:" {
+            return Ok(Self::Memory);
+        }
+
+        Ok(Self::File(PathBuf::from(value)))
+    }
+}
+
+/// Whether a connection may write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AccessMode {
+    /// Reads and writes. Only one process can hold a file open this way.
+    #[default]
+    ReadWrite,
+    /// Reads only. Several processes can read a file this way, while none writes it.
+    ReadOnly,
+}
+
+impl AccessMode {
+    pub(crate) const fn to_duckdb(self) -> duckdb::AccessMode {
+        match self {
+            Self::ReadWrite => duckdb::AccessMode::ReadWrite,
+            Self::ReadOnly => duckdb::AccessMode::ReadOnly,
+        }
+    }
+}
+
+/// The most memory DuckDB may use, in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MemoryLimit(u64);
+
+impl MemoryLimit {
+    /// `bytes` bytes.
+    #[must_use]
+    pub const fn bytes(bytes: u64) -> Self {
+        Self(bytes)
+    }
+
+    /// `megabytes` megabytes of 1 000 000 bytes, as DuckDB counts them.
+    #[must_use]
+    pub const fn megabytes(megabytes: u64) -> Self {
+        Self(megabytes.saturating_mul(1_000_000))
+    }
+
+    /// `gigabytes` gigabytes of 1 000 000 000 bytes, as DuckDB counts them.
+    #[must_use]
+    pub const fn gigabytes(gigabytes: u64) -> Self {
+        Self(gigabytes.saturating_mul(1_000_000_000))
+    }
+
+    /// The limit in bytes.
+    #[must_use]
+    pub const fn as_bytes(self) -> u64 {
+        self.0
+    }
+}
+
+impl fmt::Display for MemoryLimit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}B", self.0)
+    }
+}
+
+/// Reads `4GB`, `512MB`, `64KB`, `100B` or a plain number of bytes; `GiB`, `MiB` and `KiB` count
+/// in powers of 1024.
+impl FromStr for MemoryLimit {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let value = value.trim();
+        let split = value.find(|c: char| !c.is_ascii_digit()).unwrap_or(value.len());
+        let (number, unit) = value.split_at(split);
+        let number: u64 = number
+            .parse()
+            .map_err(|_| format!("`{value}` isn't an amount of memory such as `4GB` or `512MB`"))?;
+        let factor: u64 = match unit.trim().to_ascii_uppercase().as_str() {
+            "" | "B" => 1,
+            "KB" => 1_000,
+            "MB" => 1_000_000,
+            "GB" => 1_000_000_000,
+            "TB" => 1_000_000_000_000,
+            "KIB" => 1 << 10,
+            "MIB" => 1 << 20,
+            "GIB" => 1 << 30,
+            "TIB" => 1 << 40,
+            _ => return Err(format!("`{unit}` isn't a unit of memory; use B, KB, MB, GB or TB")),
+        };
+
+        number
+            .checked_mul(factor)
+            .map(Self)
+            .ok_or_else(|| format!("`{value}` is more memory than can be counted"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_limits_read_decimal_and_binary_units() {
+        assert_eq!("4GB".parse(), Ok(MemoryLimit::gigabytes(4)));
+        assert_eq!("512 mb".parse(), Ok(MemoryLimit::megabytes(512)));
+        assert_eq!("2GiB".parse(), Ok(MemoryLimit::bytes(2 << 30)));
+        assert_eq!("1000".parse(), Ok(MemoryLimit::bytes(1000)));
+        assert!("lots".parse::<MemoryLimit>().is_err());
+        assert!("4 parsecs".parse::<MemoryLimit>().is_err());
+        assert_eq!(MemoryLimit::megabytes(3).to_string(), "3000000B");
+    }
+
+    #[test]
+    fn the_default_connection_reads_the_environment() {
+        let env = Env::from_iter([
+            ("DUCKDB_PATH", ":memory:"),
+            ("DUCKDB_READERS", "8"),
+            ("DUCKDB_HEAVY_READERS", "3"),
+            ("DUCKDB_THREADS", "2"),
+            ("DUCKDB_MEMORY_LIMIT", "1GB"),
+            ("DUCKDB_QUERY_TIMEOUT", "30"),
+        ]);
+        let config = DuckDbConfig::from_env(&env);
+        let connection = &config.connections[DEFAULT_CONNECTION];
+
+        assert!(env.validate().is_ok());
+        assert_eq!(connection.storage, Storage::Memory);
+        assert_eq!(connection.readers.get(), 8);
+        assert_eq!(connection.heavy_readers.get(), 3);
+        assert_eq!(connection.threads.map(NonZeroUsize::get), Some(2));
+        assert_eq!(connection.memory_limit, Some(MemoryLimit::gigabytes(1)));
+        assert_eq!(connection.query_timeout, Some(Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn invalid_values_stop_the_application() {
+        let env = Env::from_iter([("DUCKDB_READERS", "0"), ("DUCKDB_MEMORY_LIMIT", "lots")]);
+        let config = DuckDbConfig::from_env(&env);
+        let problems = env.validate().expect_err("the values are invalid").to_string();
+
+        assert!(problems.contains("DUCKDB_READERS"), "{problems}");
+        assert!(problems.contains("DUCKDB_MEMORY_LIMIT"), "{problems}");
+        assert_eq!(config.connections[DEFAULT_CONNECTION].readers.get(), 4);
+    }
+}
