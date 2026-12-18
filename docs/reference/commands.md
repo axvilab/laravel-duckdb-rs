@@ -20,6 +20,7 @@ to do instead, and exit with 1.
 | `duckdb:summarize TARGET` | yes | DuckDB's `SUMMARIZE` of a table, or of a query that starts with `SELECT`, `FROM` or `WITH` |
 | `duckdb:compact` | yes | copies the file into a new one without the space deleted rows left |
 | `duckdb:extensions:install` | no | downloads the extensions the connections load |
+| `duckdb:search:rebuild [TABLE]` | yes | builds every [search index](../guide/search.md) again, or the one of `TABLE` |
 | `duckdb:archive TABLE` | no | moves old rows of the application's database into Parquet files, with a database feature |
 
 ## Options

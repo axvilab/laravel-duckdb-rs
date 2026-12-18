@@ -3,11 +3,11 @@ members = ["macros", "examples/guide", "examples/guide/stats-package"]
 
 [package]
 name = "laravel-duckdb"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT OR Apache-2.0"
-description = "DuckDB for Laravel Rust: analytics queries, fast appends, migrations, reports over the app's own database and Parquet archives"
+description = "DuckDB for Laravel Rust: analytics queries, fast appends, migrations, full-text and vector search, reports over the app's own database and Parquet archives"
 repository = "https://github.com/axvilab/laravel-duckdb-rs"
 homepage = "https://axvi.dev/packages/laravel-duckdb"
 documentation = "https://docs.rs/laravel-duckdb"
@@ -36,7 +36,7 @@ no-default-features = true
 features = ["postgres", "sqlite", "mysql"]
 
 [dependencies]
-laravel-duckdb-macros = { version = "=0.2.0", path = "macros" }
+laravel-duckdb-macros = { version = "=0.3.0", path = "macros" }
 laravel-rust = { version = "0.4", default-features = false }
 duckdb = { version = "~1.20001.0", default-features = false, features = ["vscalar"] }
 tokio = { version = "1", features = ["sync", "time", "rt"] }

@@ -1997,7 +1997,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-duckdb"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "duckdb",
  "jiff",
@@ -2016,7 +2016,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-duckdb-macros"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "proc-macro2",
  "quote",

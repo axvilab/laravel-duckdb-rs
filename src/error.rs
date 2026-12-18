@@ -65,6 +65,17 @@ pub enum Error {
     /// [`ConnectionConfig::extension`](crate::ConnectionConfig::extension) or
     /// `DUCKDB_EXTENSIONS`.
     ExtensionNotEnabled(Extension),
+    /// No [`SearchIndex`](crate::SearchIndex) is registered for this table, so it can't be
+    /// searched or rebuilt.
+    UnknownSearchIndex(String),
+    /// A search index couldn't be built, so the database didn't open, or the rebuild failed and
+    /// the index stays as it was.
+    SearchIndex {
+        /// The table the index searches.
+        table: String,
+        /// What went wrong, mostly DuckDB's message.
+        message: String,
+    },
     /// The application's own database can't be attached, with the reason.
     AppDatabase(String),
     /// The path is outside the directories DuckDB may reach files in, or that
@@ -186,6 +197,14 @@ impl fmt::Display for Error {
                 "the DuckDB extension `{extension}` isn't enabled; add `.extension(Extension::{extension:?})` to the \
                  connection, or `{extension}` to `DUCKDB_EXTENSIONS`"
             ),
+            Self::UnknownSearchIndex(table) => write!(
+                f,
+                "no DuckDB search index is registered for `{table}`; register one with \
+                 `duck.search_index(SearchIndex::table(\"{table}\").columns([..]))`"
+            ),
+            Self::SearchIndex { table, message } => {
+                write!(f, "the DuckDB search index of `{table}` wasn't built: {message}")
+            }
             Self::AppDatabase(message) => write!(f, "the application's database can't be attached: {message}"),
             Self::PathNotAllowed(path) => write!(
                 f,

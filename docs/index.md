@@ -46,6 +46,8 @@ same way.
   Parquet files.
 - Counts per minute, hour or day, with the interval bound as a value.
 - Rust functions that SQL calls by name.
+- Full-text search ranked by BM25, its index kept current as rows are written.
+- Embeddings stored as `FLOAT` arrays, and their nearest neighbours.
 - SQL closed off from the rest of the machine by default.
 
 ## Where to start

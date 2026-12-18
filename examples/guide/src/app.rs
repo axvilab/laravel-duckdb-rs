@@ -53,3 +53,43 @@ pub mod functions {
         })
     }
 }
+
+/// `guide/search.md`.
+pub mod search {
+    use laravel::Application;
+    use laravel::foundation::ApplicationBuilder;
+    use laravel_duckdb::{RegistersDuckDb, SearchIndex, Stemmer};
+
+    use super::duck_migrations;
+
+    pub fn configure() -> ApplicationBuilder {
+        Application::configure().duckdb(|duck| {
+            duck.migrations(duck_migrations()).search_index(
+                SearchIndex::table("posts")
+                    .columns(["title", "body"])
+                    .stemmer(Stemmer::English),
+            );
+        })
+    }
+}
+
+/// `guide/vectors.md`.
+pub mod vectors {
+    use laravel::Application;
+    use laravel::foundation::ApplicationBuilder;
+    use laravel_duckdb::{ConnectionConfig, DuckDbConfig, Extension, RegistersDuckDb};
+
+    use super::duck_migrations;
+
+    pub fn configure() -> ApplicationBuilder {
+        Application::configure()
+            .duckdb(|duck| {
+                duck.migrations(duck_migrations());
+            })
+            .with_config(|config, _| {
+                config
+                    .section_mut::<DuckDbConfig>()
+                    .add_connection("vectors", ConnectionConfig::memory().extension(Extension::Vss));
+            })
+    }
+}

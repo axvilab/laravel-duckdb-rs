@@ -37,6 +37,9 @@ let top = duck::query!("SELECT path, count(*) AS views FROM page_views WHERE vie
 - Exports into Parquet, CSV and JSON, and old rows archived into Parquet by month
 - Intervals bound from `laravel::time` spans, for `time_bucket`, gap filling and `ASOF JOIN`
 - Rust functions and closures that SQL calls by name, on every connection
+- Full-text search with `duck::search`, ranked by BM25, on DuckDB's `fts` index kept current
+  as rows are written
+- Embeddings as `Vec<f32>` in `FLOAT[N]` columns, and nearest neighbours by cosine distance
 - The framework's `db_query` spans, `duck::listen`, and `refresh_duckdb` for tests
 - SQL closed off from files, URLs and settings by default
 
@@ -44,7 +47,7 @@ let top = duck::query!("SELECT path, count(*) AS views FROM page_views WHERE vie
 
 ```toml
 [dependencies]
-laravel-duckdb = "0.2"
+laravel-duckdb = "0.3"
 ```
 
 Register it in `src/app.rs`, with the migrations in `database/duckdb`:
@@ -70,6 +73,8 @@ goes on from here.
 - [Queries and types](https://github.com/axvilab/laravel-duckdb-rs/blob/main/docs/guide/queries.md)
 - [Time series](https://github.com/axvilab/laravel-duckdb-rs/blob/main/docs/guide/time-series.md)
 - [Rust functions in SQL](https://github.com/axvilab/laravel-duckdb-rs/blob/main/docs/guide/functions.md)
+- [Full-text search](https://github.com/axvilab/laravel-duckdb-rs/blob/main/docs/guide/search.md)
+- [Vector search](https://github.com/axvilab/laravel-duckdb-rs/blob/main/docs/guide/vectors.md)
 - [One process owns the file](https://github.com/axvilab/laravel-duckdb-rs/blob/main/docs/guide/one-process.md)
 - [Settings](https://github.com/axvilab/laravel-duckdb-rs/blob/main/docs/reference/settings.md)
 - [Going live](https://github.com/axvilab/laravel-duckdb-rs/blob/main/docs/further/going-live.md)

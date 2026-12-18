@@ -1,7 +1,11 @@
 //! The guides' code, run against a test database of its own.
 
-use guide::{app, app_database, appends, exports, functions, one_process, queries, stats, time_series, transactions};
+use guide::{
+    app, app_database, appends, exports, functions, one_process, queries, search, stats, time_series, transactions,
+    vectors,
+};
 use laravel::foundation::ApplicationBuilder;
+use laravel::testing::MakesConsoleRequests;
 use laravel::time::civil::date;
 use laravel::time::{Timestamp, ToSpan};
 use laravel_duckdb::{self as duck, RegistersDuckDb};
@@ -238,4 +242,90 @@ async fn the_functions_of_the_guide_run() {
     assert_eq!(checks.try_get::<bool>(0), Ok(true));
     assert_eq!(checks.try_get::<i64>(1), Ok(12));
     assert_eq!(checks.try_get::<bool>(2), Ok(true));
+}
+
+/// Installs the extensions `app` loads, as `duckdb:extensions:install` does at deploy, so the test
+/// runs on a machine that has none yet.
+async fn install_extensions(app: ApplicationBuilder) {
+    app.for_testing(env!("CARGO_MANIFEST_DIR"))
+        .create()
+        .command("duckdb:extensions:install")
+        .await
+        .assert_successful();
+}
+
+#[laravel::test]
+async fn the_search_of_the_guide_runs() {
+    let configure = || app::search::configure().with_envs([("DUCKDB_EXTENSIONS", "fts")]);
+    install_extensions(configure()).await;
+    let app = configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .refresh_duckdb()
+        .create();
+
+    let (found, titles, renamed, viewed) = app
+        .scope(async || {
+            duck::query!(
+                "INSERT INTO posts VALUES
+                     (1, 'Counting page views', 'DuckDB counts the views of every page.'),
+                     (2, 'Fast appends', 'Appended rows are written in batches.');
+                 INSERT INTO page_views VALUES ('/posts/1', 200, TIMESTAMP '2026-12-18 10:00:00');"
+            )
+            .unprepared()
+            .await?;
+            let found = search::find_posts("counting views").await?;
+            let titles = search::find_in_titles("fast appends").await?;
+            search::rename_post(2, "Batched writes").await?;
+            let renamed = search::find_posts("batched").await?;
+            let viewed = search::find_viewed_posts("views").await?;
+            Ok::<_, duck::Error>((found, titles, renamed, viewed))
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(found.iter().map(|hit| hit.id).collect::<Vec<_>>(), [1]);
+    assert_eq!(titles[0].title, "Fast appends");
+    assert_eq!(renamed[0].title, "Batched writes");
+    assert_eq!(viewed.len(), 1);
+    assert_eq!(viewed[0].views, 1);
+}
+
+/// A vector of 384 floats, all zero but 1 at `position`.
+fn unit(position: usize) -> Vec<f32> {
+    let mut vector = vec![0.0; 384];
+    vector[position] = 1.0;
+
+    vector
+}
+
+#[laravel::test]
+async fn the_vector_recipes_of_the_guide_run() {
+    install_extensions(app::vectors::configure()).await;
+    let app = app::vectors::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .refresh_duckdb()
+        .create();
+
+    let (nearest, neighbours, indexed) = app
+        .scope(async || {
+            vectors::store(1, unit(0)).await?;
+            let mut close = unit(0);
+            close[1] = 0.1;
+            vectors::store(2, close).await?;
+            vectors::store(3, unit(2)).await?;
+            duck::flush().await?;
+            let nearest = vectors::similar(unit(0)).await?;
+            let neighbours = vectors::similar_to_document(1).await?;
+            vectors::load_vector_index().await?;
+            let indexed = vectors::similar_with_index(unit(0)).await?;
+            Ok::<_, duck::Error>((nearest, neighbours, indexed))
+        })
+        .await
+        .unwrap();
+
+    let ids = |similar: &[vectors::Similar]| similar.iter().map(|row| row.document_id).collect::<Vec<_>>();
+    assert_eq!(ids(&nearest), [1, 2, 3]);
+    assert!(nearest[0].distance.abs() < 1e-6);
+    assert_eq!(ids(&neighbours), [2, 3]);
+    assert_eq!(ids(&indexed), [1, 2, 3]);
 }

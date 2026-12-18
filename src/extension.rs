@@ -23,11 +23,23 @@ pub enum Extension {
     Icu,
     /// `httpfs`: reads and writes files over HTTP and S3.
     Httpfs,
+    /// `fts`: full-text search, for [`SearchIndex`](crate::SearchIndex) and [`search`](crate::search).
+    Fts,
+    /// `vss`: vector similarity search, for HNSW indexes on a database in memory.
+    Vss,
 }
 
 impl Extension {
     /// Every extension, in name order.
-    pub(crate) const ALL: [Self; 5] = [Self::Httpfs, Self::Icu, Self::MySql, Self::Postgres, Self::Sqlite];
+    pub(crate) const ALL: [Self; 7] = [
+        Self::Fts,
+        Self::Httpfs,
+        Self::Icu,
+        Self::MySql,
+        Self::Postgres,
+        Self::Sqlite,
+        Self::Vss,
+    ];
 
     /// The name `INSTALL` and `LOAD` take, and the one `duckdb_extensions()` lists.
     pub(crate) const fn duckdb_name(self) -> &'static str {
@@ -37,6 +49,8 @@ impl Extension {
             Self::MySql => "mysql_scanner",
             Self::Icu => "icu",
             Self::Httpfs => "httpfs",
+            Self::Fts => "fts",
+            Self::Vss => "vss",
         }
     }
 
@@ -48,6 +62,8 @@ impl Extension {
             Self::MySql => "mysql",
             Self::Icu => "icu",
             Self::Httpfs => "httpfs",
+            Self::Fts => "fts",
+            Self::Vss => "vss",
         }
     }
 }
@@ -58,7 +74,7 @@ impl fmt::Display for Extension {
     }
 }
 
-/// Reads `postgres`, `sqlite`, `mysql`, `icu` or `httpfs`, in any letter case.
+/// Reads `postgres`, `sqlite`, `mysql`, `icu`, `httpfs`, `fts` or `vss`, in any letter case.
 impl FromStr for Extension {
     type Err = String;
 
@@ -66,7 +82,9 @@ impl FromStr for Extension {
         Self::ALL
             .into_iter()
             .find(|extension| extension.name().eq_ignore_ascii_case(value.trim()))
-            .ok_or_else(|| format!("`{value}` isn't an extension; use postgres, sqlite, mysql, icu or httpfs"))
+            .ok_or_else(|| {
+                format!("`{value}` isn't an extension; use postgres, sqlite, mysql, icu, httpfs, fts or vss")
+            })
     }
 }
 
@@ -111,6 +129,9 @@ mod tests {
         assert_eq!(" SQLite ".parse(), Ok(Extension::Sqlite));
         assert_eq!("mysql".parse(), Ok(Extension::MySql));
         assert!("postgres_scanner".parse::<Extension>().is_err());
+        assert_eq!("FTS".parse(), Ok(Extension::Fts));
+        assert_eq!("vss".parse(), Ok(Extension::Vss));
         assert_eq!(Extension::MySql.to_string(), "mysql");
+        assert_eq!(Extension::Fts.to_string(), "fts");
     }
 }

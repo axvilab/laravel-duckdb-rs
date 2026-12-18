@@ -62,7 +62,9 @@ pub fn opened_up() -> ConnectionConfig {
 | `.unlock_configuration()` | `DUCKDB_LOCK_CONFIGURATION=false` | SQL may change DuckDB's settings with `SET` |
 | `.max_temp_directory_size(ByteSize)` | `DUCKDB_MAX_TEMP_DIRECTORY_SIZE` | caps the disk DuckDB fills with what doesn't fit in memory; 90% of the free disk by default |
 
-Open up only a connection whose SQL you write yourself.
+Open up only a connection whose SQL you write yourself. An unlocked connection also lets SQL turn
+on `hnsw_enable_experimental_persistence`, which keeps HNSW indexes in the file, where a crash can
+break them: see [Vector search](../guide/vectors.md#an-hnsw-index).
 
 ## Commands and SQL from people
 
