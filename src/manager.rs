@@ -5,16 +5,18 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use laravel::container::Inject;
-use tokio::sync::OnceCell;
+use tokio::sync::{OnceCell, RwLock};
 
-use crate::config::Storage;
-use crate::database::{Database, Lane};
+use crate::app::DuckDb;
+use crate::config::{ConnectionConfig, Storage};
+use crate::database::{Database, Lane, blocking};
 use crate::job::lock;
+use crate::maintenance::{self, Compacted, Retention};
 use crate::migrations::{Migrations, Ran, drop_all, migrate, ran};
-use crate::{DuckDbConfig, Error, Result};
+use crate::{AccessMode, DuckDbConfig, Error, Result};
 
 tokio::task_local! {
     /// The connection whose database the current task sets up as it opens, such as by running
@@ -30,10 +32,24 @@ pub(crate) struct Manager {
     shutdown_timeout: Duration,
     /// The migrations of the default connection, which run as it opens.
     migrations: Migrations,
+    /// The retention rules of the default connection, each with when it last ran.
+    retention: Mutex<Vec<(Retention, Option<Instant>)>>,
+    /// How often the server compacts the default connection's file.
+    compaction: Option<Duration>,
+    /// When the manager was made: the last compaction, when the file system can't tell.
+    started: SystemTime,
     databases: Mutex<BTreeMap<String, Arc<OnceCell<Arc<Database>>>>>,
     closed: AtomicBool,
-    /// When the server last logged that another process holds a connection's file, by name.
-    locked_logged: Mutex<BTreeMap<String, Instant>>,
+    /// Held to reach or open a database; a compaction holds it alone while it swaps the file.
+    swap: RwLock<()>,
+    /// The last failure the server logged for a connection that didn't open, by name.
+    failures: Mutex<BTreeMap<String, Failure>>,
+}
+
+/// A failure to open that the server logged.
+struct Failure {
+    message: String,
+    at: Instant,
 }
 
 /// The application's manager.
@@ -44,20 +60,21 @@ pub(crate) async fn manager() -> Result<Inject<Manager>> {
 }
 
 impl Manager {
-    pub(crate) fn new(
-        config: DuckDbConfig,
-        base_path: PathBuf,
-        shutdown_timeout: Duration,
-        migrations: Migrations,
-    ) -> Self {
+    /// The manager of the connections in `config`, with what the application registered on
+    /// `duck`.
+    pub(crate) fn new(config: DuckDbConfig, base_path: PathBuf, shutdown_timeout: Duration, duck: &DuckDb) -> Self {
         Self {
             config,
             base_path,
             shutdown_timeout,
-            migrations,
+            migrations: duck.migrations.clone(),
+            retention: Mutex::new(duck.retention.iter().map(|rule| (rule.clone(), None)).collect()),
+            compaction: duck.compaction,
+            started: SystemTime::now(),
             databases: Mutex::new(BTreeMap::new()),
             closed: AtomicBool::new(false),
-            locked_logged: Mutex::new(BTreeMap::new()),
+            swap: RwLock::new(()),
+            failures: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -70,11 +87,48 @@ impl Manager {
         self.config.connections.keys().map(String::as_str)
     }
 
+    /// The settings of the connection `name`.
+    pub(crate) fn connection_config(&self, name: &str) -> Result<&ConnectionConfig> {
+        self.config
+            .connections
+            .get(name)
+            .ok_or_else(|| Error::UnknownConnection(name.to_owned()))
+    }
+
+    /// The application's root.
+    pub(crate) fn base_path(&self) -> &std::path::Path {
+        &self.base_path
+    }
+
+    /// The application's DuckDB config.
+    pub(crate) const fn config(&self) -> &DuckDbConfig {
+        &self.config
+    }
+
+    /// Where DuckDB finds its extensions, when the config says.
+    pub(crate) fn extension_directory(&self) -> Option<PathBuf> {
+        self.config
+            .extension_directory
+            .as_ref()
+            .map(|directory| self.base_path.join(directory))
+    }
+
+    /// The absolute path of the connection `name`'s file, or `None` for a database in memory.
+    pub(crate) fn file(&self, name: &str) -> Result<Option<PathBuf>> {
+        let Storage::File(path) = &self.connection_config(name)?.storage else {
+            return Ok(None);
+        };
+
+        std::path::absolute(self.base_path.join(path))
+            .map(Some)
+            .map_err(|error| Error::Query(format!("the DuckDB path {} can't be resolved: {error}", path.display())))
+    }
+
     /// The open database of the connection `name`, opened now if it isn't yet. The default
     /// connection runs its pending migrations as it opens, before any query reaches it. An open
     /// that fails, or whose migration fails, runs again on the next call.
     pub(crate) async fn database(&self, name: &str) -> Result<Arc<Database>> {
-        self.database_with(name, async |database| self.migrate_on_open(name, database).await)
+        self.database_with(name, async |database| self.set_up(name, database).await)
             .await
     }
 
@@ -89,6 +143,7 @@ impl Manager {
         if let Some(database) = opening(name) {
             return Ok(database);
         }
+        let _reaching = self.swap.read().await;
         if self.closed.load(Ordering::SeqCst) {
             return Err(Error::Closed);
         }
@@ -111,8 +166,19 @@ impl Manager {
         Ok(Arc::clone(database))
     }
 
-    /// Runs the pending migrations on the default connection that just opened.
-    async fn migrate_on_open(&self, name: &str, database: &Arc<Database>) -> Result<()> {
+    /// Sets up a database that just opened: attaches the application's database when the
+    /// connection says so, and runs the default connection's pending migrations.
+    async fn set_up(&self, name: &str, database: &Arc<Database>) -> Result<()> {
+        #[cfg(feature = "app-database")]
+        if self.connection_config(name)?.attach_app_database {
+            let extensions = self.connection_config(name)?.extensions.clone();
+            let app = crate::attach::AppDatabase::from_config()?;
+            database
+                .run(Lane::Writer, move |connection| {
+                    crate::attach::attach(connection, &app, &extensions, AccessMode::ReadOnly)
+                })
+                .await?;
+        }
         if name != self.default_connection() || self.migrations.is_empty() {
             return Ok(());
         }
@@ -162,22 +228,37 @@ impl Manager {
         migrate(&database, name, &self.migrations, starting).await
     }
 
-    /// The migrations recorded on the default connection. When it isn't open, it opens just to
-    /// read them, without migrating, and closes again.
+    /// The migrations recorded on the default connection, as [`Self::inspect`] reads them.
     pub(crate) async fn ran(&self) -> Result<Vec<Ran>> {
+        self.inspect(self.default_connection(), ran).await
+    }
+
+    /// Runs `work` on the writer of the connection `name`. When the connection isn't open, it
+    /// opens just for `work`, without migrating, and closes again, so looking changes nothing.
+    pub(crate) async fn inspect<T: Send + 'static>(
+        &self,
+        name: &str,
+        work: impl FnOnce(&duckdb::Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let _reaching = self.swap.read().await;
         if self.closed.load(Ordering::SeqCst) {
             return Err(Error::Closed);
         }
-        let name = self.default_connection();
         if let Some(database) = self.cell(name).get() {
-            return database.run(Lane::Writer, ran).await;
+            return database.run(Lane::Writer, work).await;
         }
 
         let database = self.open(name).await?;
-        let recorded = database.run(Lane::Writer, ran).await;
+        let result = database.run(Lane::Writer, work).await;
         self.close_database(database).await;
 
-        recorded
+        result
+    }
+
+    /// The appended rows waiting for the writer of the connection `name`, when it's open in
+    /// this process.
+    pub(crate) fn queued_rows(&self, name: &str) -> Option<usize> {
+        self.cell(name).get()?.queued_rows().ok()
     }
 
     /// The migrations the application registered.
@@ -187,33 +268,28 @@ impl Manager {
 
     /// Opens the database of the connection `name`.
     async fn open(&self, name: &str) -> Result<Arc<Database>> {
-        let config = self
-            .config
-            .connections
-            .get(name)
-            .ok_or_else(|| Error::UnknownConnection(name.to_owned()))?
-            .clone();
-        let path = match &config.storage {
-            Storage::File(path) => Some(std::path::absolute(self.base_path.join(path)).map_err(|error| {
-                Error::Query(format!("the DuckDB path {} can't be resolved: {error}", path.display()))
-            })?),
-            Storage::Memory => None,
-        };
+        let config = self.connection_config(name)?.clone();
+        let path = self.file(name)?;
+        let extensions = self.extension_directory();
 
-        tokio::task::spawn_blocking(move || Database::open(&config, path.as_deref()))
+        blocking(move || Database::open(&config, path.as_deref(), extensions.as_deref()))
             .await
-            .map_err(|error| Error::Query(format!("opening DuckDB failed: {error}")))?
             .map(Arc::new)
     }
 
     /// Closes a database that isn't in its cell; a failure is logged.
     async fn close_database(&self, database: Arc<Database>) {
-        let timeout = self.shutdown_timeout;
-        match tokio::task::spawn_blocking(move || database.close(timeout)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => tracing::warn!("closing DuckDB failed: {error}"),
-            Err(error) => tracing::warn!("closing DuckDB failed: {error}"),
+        if let Err(error) = self.close_now(database).await {
+            tracing::warn!("closing DuckDB failed: {error}");
         }
+    }
+
+    /// Writes a database's appended rows, checkpoints it and closes it, within the server's
+    /// shutdown timeout.
+    async fn close_now(&self, database: Arc<Database>) -> Result<()> {
+        let timeout = self.shutdown_timeout;
+
+        blocking(move || database.close(timeout)).await
     }
 
     fn cell(&self, name: &str) -> Arc<OnceCell<Arc<Database>>> {
@@ -222,21 +298,99 @@ impl Manager {
         Arc::clone(databases.entry(name.to_owned()).or_default())
     }
 
-    /// Whether to log, now, that another process holds the file of the connection `name`: the
-    /// first time, and then once every `every` while it does.
-    pub(crate) fn should_log_locked(&self, name: &str, every: Duration) -> bool {
-        let mut logged = lock(&self.locked_logged);
-        if logged.get(name).is_some_and(|at| at.elapsed() < every) {
+    /// Whether to log, now, that the connection `name` failed to open with `error`: the first
+    /// time, when the error changes, and then once every `every` while it stays the same.
+    pub(crate) fn should_log_failure(&self, name: &str, error: &Error, every: Duration) -> bool {
+        let message = error.to_string();
+        let mut failures = lock(&self.failures);
+        let repeated = failures
+            .get(name)
+            .is_some_and(|last| last.message == message && last.at.elapsed() < every);
+        if repeated {
             return false;
         }
-        logged.insert(name.to_owned(), Instant::now());
+        failures.insert(
+            name.to_owned(),
+            Failure {
+                message,
+                at: Instant::now(),
+            },
+        );
 
         true
     }
 
-    /// Forgets that another process held the file of the connection `name`; `true` when it did.
-    pub(crate) fn opened_after_lock(&self, name: &str) -> bool {
-        lock(&self.locked_logged).remove(name).is_some()
+    /// Forgets that the connection `name` failed to open; `true` when it had.
+    pub(crate) fn recovered(&self, name: &str) -> bool {
+        lock(&self.failures).remove(name).is_some()
+    }
+
+    /// The retention rules due now, marked as run.
+    pub(crate) fn due_retention(&self) -> Vec<Retention> {
+        let mut rules = lock(&self.retention);
+
+        rules
+            .iter_mut()
+            .filter(|(rule, ran)| ran.is_none_or(|ran| ran.elapsed() >= rule.interval()))
+            .map(|(rule, ran)| {
+                *ran = Some(Instant::now());
+                rule.clone()
+            })
+            .collect()
+    }
+
+    /// Whether the default connection's file is due for compaction: `compaction` is set and its
+    /// interval has passed since the file was made, or since the server started when the file
+    /// system doesn't record that.
+    pub(crate) fn compaction_due(&self) -> Result<bool> {
+        let Some(every) = self.compaction else {
+            return Ok(false);
+        };
+        let Some(path) = self.file(self.default_connection())? else {
+            return Ok(false);
+        };
+        let made = maintenance::made_at(&path).unwrap_or(self.started);
+
+        Ok(made.elapsed().is_ok_and(|age| age >= every))
+    }
+
+    /// Compacts the file of the connection `name`: copies it into a new file without the space
+    /// deleted rows left, and puts that in its place.
+    ///
+    /// It opens the connection first, so another process's lock stops it with
+    /// [`Error::Locked`]. Then it holds every query back, closes the database, copies and swaps
+    /// the file, and opens it again. Queries that were running are cancelled.
+    pub(crate) async fn compact(&self, name: &str) -> Result<Compacted> {
+        let config = self.connection_config(name)?.clone();
+        let Some(path) = self.file(name)? else {
+            return Err(Error::Query(
+                "a DuckDB database in memory can't be compacted".to_owned(),
+            ));
+        };
+        if config.access_mode == AccessMode::ReadOnly {
+            return Err(Error::Query(
+                "a read-only DuckDB connection can't be compacted".to_owned(),
+            ));
+        }
+        self.database(name).await?;
+
+        let compacted = {
+            let _alone = self.swap.write().await;
+            if self.closed.load(Ordering::SeqCst) {
+                return Err(Error::Closed);
+            }
+            let cell = lock(&self.databases).remove(name);
+            if let Some(database) = cell.and_then(|cell| cell.get().cloned()) {
+                self.close_now(database).await?;
+            }
+            let extensions = self.extension_directory();
+            let prepare = copy_preparation(&config)?;
+            blocking(move || maintenance::compact(&path, extensions.as_deref(), prepare)).await
+        };
+        // The server takes the file back at once, before another process can.
+        self.database(name).await?;
+
+        compacted
     }
 
     /// Closes every open database: writes its appended rows, checkpoints it and lets go of its
@@ -257,6 +411,32 @@ impl Manager {
 
         result
     }
+}
+
+/// What sets up the database that copies a file for a compaction.
+type Preparation = Box<dyn FnOnce(&duckdb::Connection) -> Result<()> + Send>;
+
+/// Attaches the application's database to the database that copies the file, when the
+/// connection attaches it, so views that read from it can be copied.
+#[cfg(feature = "app-database")]
+fn copy_preparation(config: &ConnectionConfig) -> Result<Preparation> {
+    if !config.attach_app_database {
+        return Ok(Box::new(|_| Ok(())));
+    }
+    let app = crate::attach::AppDatabase::from_config()?;
+
+    Ok(Box::new(move |connection| {
+        app.attach_standalone(connection, AccessMode::ReadOnly)
+    }))
+}
+
+#[cfg(not(feature = "app-database"))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the same shape as with the `app-database` feature"
+)]
+fn copy_preparation(_: &ConnectionConfig) -> Result<Preparation> {
+    Ok(Box::new(|_| Ok(())))
 }
 
 /// The database the current task sets up for the connection `name`, if it does.

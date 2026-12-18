@@ -36,6 +36,13 @@ let hits = duck::query!("SELECT path, count(*) AS hits FROM events WHERE created
   checkpoints it as it stops; another process gets `duck::Error::Locked` with the server's PID
 - Migrations compiled into the binary, run forward in name order as the database opens, and
   `duckdb:migrate`, `duckdb:migrate:status`, `duckdb:migrate:fresh` and `make:duckdb-migration`
+- Retention rules that delete old rows in the server, and compaction that gives their space back
+- The application's own PostgreSQL, SQLite or MySQL database attached as `app`, read-only, and
+  `duckdb:archive` to move a table's old rows from it into Parquet files by month
+- `duck::export` into Parquet, CSV or JSON files, inside the directories the config allows
+- `duckdb:status`, `duckdb:summarize`, `duckdb:compact` and `duckdb:extensions:install`
+- Extensions only when the config names them, installed ahead of time: DuckDB never downloads one
+  by itself
 - Files and `:memory:` databases, and named connections
 
 ## Installation
@@ -82,6 +89,9 @@ DUCKDB_PATH=storage/app/analytics.duckdb
 | `DUCKDB_FLUSH_EVERY` | `1` | seconds an appended row may wait before it's written |
 | `DUCKDB_FLUSH_ROWS` | `10000` | appended rows written at once, without waiting |
 | `DUCKDB_QUEUE_ROWS` | `100000` | appended rows that may wait for the writer |
+| `DUCKDB_EXTENSIONS` | none | extensions to load, such as `postgres,icu` |
+| `DUCKDB_EXTENSION_DIRECTORY` | `~/.duckdb/extensions` | where extensions are installed |
+| `DUCKDB_ATTACH_APP_DATABASE` | `false` | attach the application's database as the file opens |
 
 More files are named connections:
 
@@ -131,7 +141,13 @@ They run on the default connection, by themselves: when the server opens the fil
 and when any process opens it first, before its first query. Each run records its migrations
 under one batch number. When one fails, the file doesn't open: queries return
 `duck::Error::Migration` with its name and error, the migrations before it stay applied, and the
-next open runs it again. The server tries again every minute.
+next open runs it again. The server tries again every minute, and logs the same failure once an
+hour.
+
+A migration's queries reach the database that's opening because they run in the migration's
+own task. A task it starts with `tokio::spawn` runs outside it: a DuckDB query there waits for the
+open, which waits for the migration, so the migration never ends. Await the queries in the
+migration itself.
 
 The commands work on the file when no server holds it:
 
@@ -214,6 +230,136 @@ worker or a command that opens the file while the server runs gets `duck::Error:
 the server's PID, in a few milliseconds. `duck::is_owner()` tells a command whether it may work
 on the file itself, and `duck::close()` checkpoints and closes the file when such a command is
 done.
+
+## Retention and compaction
+
+```rust
+use laravel::time::ToSpan;
+use laravel_duckdb::Retention;
+
+Application::configure().duckdb(|duck| {
+    duck.migrations(duck_migrations())
+        .retention(Retention::table("page_views").column("viewed_at").keep(30.days()))
+        .retention(Retention::table("events").keep(7.days()).every(10.minutes()))
+        .compaction(1.week());
+})
+```
+
+A retention rule deletes the rows of the default connection's table whose column, `created_at`
+unless `.column(..)` names another, is older than `keep`, and checkpoints. It runs in the server
+once an hour, or every `.every(..)`. Rows with a NULL time stay. A failing rule is logged and
+doesn't stop the others.
+
+Deleted rows leave space in the file that new rows reuse, but the file doesn't shrink.
+Compaction copies the file into a new one without that space, then renames it over the old one,
+so a crash leaves one or the other. `.compaction(1.week())` does it in the server once the file
+is a week old (a compaction makes a new file), and `duckdb:compact` does it by hand when no
+server holds the file. While it copies, writes wait and running queries are cancelled.
+
+Both run in the server, which owns the file. A scheduled command couldn't open it.
+
+## The application's database
+
+DuckDB reads the application's own database through an extension: enable the feature for its
+driver, and the extension on the connection:
+
+```toml
+laravel-duckdb = { version = "0.1", features = ["postgres"] } # or "sqlite", "mysql"
+```
+
+```ini
+DUCKDB_EXTENSIONS=postgres
+```
+
+Install the extension once, such as at deploy, where the server can read it:
+
+```shell
+laravel duckdb:extensions:install
+```
+
+Then attach the default connection of the application's `database` config (`DATABASE_URL`) as
+`app`, and query its tables next to DuckDB's:
+
+```rust
+duck::attach_app_database().await?;
+
+let rows = duck::query!(
+    "SELECT o.status, count(*) AS orders, count(v.path) AS views
+     FROM app.orders o LEFT JOIN page_views v ON v.order_id = o.id
+     GROUP BY o.status"
+)
+.heavy()
+.select()
+.await?;
+```
+
+`DUCKDB_ATTACH_APP_DATABASE=true`, or `ConnectionConfig::attach_app_database()`, attaches it as
+the file opens. It's attached read-only. The credentials go into a DuckDB secret that lives in
+memory: they're not in `duckdb_databases()`, the logs or the errors.
+
+DuckDB never downloads an extension by itself. One the config names that isn't installed stops the
+file from opening with `duck::Error::ExtensionNotInstalled`, and one it doesn't name fails with
+`duck::Error::ExtensionNotEnabled`, both saying what to do. `Extension` lists the ones it knows:
+`Postgres`, `Sqlite`, `MySql`, `Icu` and `Httpfs`.
+
+## Exports and archives
+
+```rust
+use laravel_duckdb::Format;
+
+let rows = duck::export(
+    duck::query!("SELECT * FROM page_views WHERE viewed_at >= {since}"),
+    "storage/app/exports/page-views.parquet",
+    Format::Parquet,
+)
+.await?;
+```
+
+writes Parquet compressed with zstd, CSV with a header, or JSON with one object per line. The
+file must be inside `storage/app/exports`, or a directory added with
+`DuckDbConfig::allow_directory`, after symbolic links are followed.
+
+`duckdb:archive` moves a table's old rows out of the application's database into Parquet files,
+one directory per year and month:
+
+```shell
+laravel duckdb:archive orders --older-than 1y --dry-run
+laravel duckdb:archive orders --older-than 1y
+laravel duckdb:archive audits --older-than 90d --column logged_at --to storage/cold
+```
+
+In one transaction, it writes the rows older than the age, by `created_at` unless `--column`
+names another, into `storage/archive/orders/year=2025/month=3/...`, reads the files back to check
+they hold every row, and deletes the rows. When a count differs, it rolls back and removes the
+files it wrote. `--dry-run` only counts. With `APP_ENV=production` it asks first; `--force` doesn't.
+It works on the application's database only, so it runs while the server holds the DuckDB file.
+
+The archive is plain Parquet, so DuckDB reads it back with SQL, by a path from the directory the
+process runs in:
+
+```rust
+let rows = duck::query!(
+    "SELECT year, month, sum(total) AS total
+     FROM read_parquet('storage/archive/orders/**/*.parquet', hive_partitioning = true)
+     GROUP BY ALL ORDER BY ALL"
+)
+.heavy()
+.select()
+.await?;
+```
+
+## Commands
+
+| Command | |
+| --- | --- |
+| `duckdb:status` | the DuckDB version, the file and its write-ahead log, each table's rows, the pending migrations and the append queue |
+| `duckdb:summarize TABLE` | DuckDB's `SUMMARIZE` of a table, or of a query that starts with `SELECT`, `FROM` or `WITH`, as a table |
+| `duckdb:compact` | compacts the file |
+| `duckdb:extensions:install` | downloads the extensions the connections load |
+| `duckdb:archive TABLE --older-than AGE` | moves old rows of the application's database into Parquet files |
+
+`--connection=NAME` picks another connection for the first three. While the server holds the
+file, the commands that open it print `duck::Error::Locked` with the server's PID.
 
 ## License
 

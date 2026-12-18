@@ -4,10 +4,13 @@
 
 use std::time::Duration;
 
+use jiff::ZonedDateTimeArithmetic;
 use laravel::config::{Config, Env};
 use laravel::container::{Container, Registrar};
 use laravel::foundation::{ApplicationBuilder, Host, ServiceProvider};
 
+use crate::database::Lane;
+use crate::maintenance::{Retention, exact, retain};
 use crate::manager::{Manager, manager};
 use crate::{DuckDbConfig, Error, Migrations, Result, commands};
 
@@ -18,8 +21,11 @@ pub trait RegistersDuckDb {
     /// when it stops. `configure` registers the application's [migrations](crate::migrations!)
     /// on the [`DuckDb`] builder; they run as the default connection opens.
     ///
-    /// It also adds the `duckdb:migrate`, `duckdb:migrate:status`, `duckdb:migrate:fresh` and
-    /// `make:duckdb-migration` commands.
+    /// It also adds the `duckdb:migrate`, `duckdb:migrate:status`, `duckdb:migrate:fresh`,
+    /// `make:duckdb-migration`, `duckdb:status`, `duckdb:summarize`, `duckdb:compact` and
+    /// `duckdb:extensions:install` commands, and `duckdb:archive` with a database feature.
+    ///
+    /// Calling it again adds what the second `configure` registers to the first.
     ///
     /// ```ignore
     /// use laravel::Application;
@@ -46,11 +52,15 @@ impl RegistersDuckDb for ApplicationBuilder {
     }
 }
 
-/// What the application and packages register for DuckDB: the [`Migrations`] of the default
-/// connection.
+/// What the application and packages register for DuckDB's default connection: its
+/// [`Migrations`], [`Retention`] rules and compaction.
 #[derive(Debug, Default)]
 pub struct DuckDb {
-    migrations: Migrations,
+    pub(crate) migrations: Migrations,
+    pub(crate) retention: Vec<Retention>,
+    pub(crate) compaction: Option<Duration>,
+    /// Whether the service provider registered itself already, when `.duckdb(..)` runs twice.
+    registered: bool,
 }
 
 impl DuckDb {
@@ -58,6 +68,26 @@ impl DuckDb {
     /// migration runs in name order, whoever registered it.
     pub fn migrations(&mut self, migrations: Migrations) -> &mut Self {
         self.migrations.add(migrations);
+
+        self
+    }
+
+    /// Adds a rule that deletes a table's old rows in the server:
+    /// `duck.retention(Retention::table("events").keep(7.days()))`.
+    pub fn retention(&mut self, rule: Retention) -> &mut Self {
+        self.retention.push(rule);
+
+        self
+    }
+
+    /// Compacts the default connection's file in the server every `interval`, such as
+    /// `1.day()` with `laravel::time::ToSpan`, or a `Duration`: copies it into a new
+    /// file without the space deleted rows left, as `duckdb:compact` does.
+    ///
+    /// The interval counts from when the file was made, which a compaction does, so restarts
+    /// don't put it off. While it copies, writes wait and running queries are cancelled.
+    pub fn compaction(&mut self, interval: impl Into<ZonedDateTimeArithmetic>) -> &mut Self {
+        self.compaction = Some(exact(interval));
 
         self
     }
@@ -96,8 +126,11 @@ struct DuckDbServiceProvider;
 /// How often the server tries again to open a file another process held when it started.
 const OPEN_EVERY: Duration = Duration::from_secs(60);
 
-/// How often the server logs again that another process still holds a file.
-const LOCKED_LOG_EVERY: Duration = Duration::from_hours(1);
+/// How often the server logs again that a file still doesn't open for the same reason.
+const FAILURE_LOG_EVERY: Duration = Duration::from_hours(1);
+
+/// How often the server looks for retention rules and a compaction that are due.
+const MAINTAIN_EVERY: Duration = Duration::from_mins(1);
 
 /// The close tick never comes due on its own: it runs once, as the server stops.
 const NEVER: Duration = Duration::from_hours(10 * 365 * 24);
@@ -108,8 +141,10 @@ impl ServiceProvider for DuckDbServiceProvider {
     }
 
     fn register(&self, app: &mut Registrar) {
-        // The builder exists even when nothing registers migrations.
-        app.duckdb();
+        // `.duckdb(..)` called twice adds the provider twice; the second does nothing.
+        if std::mem::replace(&mut app.duckdb().registered, true) {
+            return;
+        }
         let config = app.config().section::<DuckDbConfig>().clone();
         let base_path = app.config().app.base_path.clone();
         let shutdown_timeout = *app.config().server.shutdown_timeout;
@@ -117,8 +152,8 @@ impl ServiceProvider for DuckDbServiceProvider {
             let config = config.clone();
             let base_path = base_path.clone();
             async move {
-                let migrations = app.resolve::<DuckDb>().await?.migrations.clone();
-                Ok(Manager::new(config, base_path, shutdown_timeout, migrations))
+                let duck = app.resolve::<DuckDb>().await?;
+                Ok(Manager::new(config, base_path, shutdown_timeout, &duck))
             }
         });
 
@@ -132,6 +167,14 @@ impl ServiceProvider for DuckDbServiceProvider {
             .name("duckdb-close")
             .when(Host::is_server)
             .run_on_shutdown();
+        app.ticks()
+            .every(MAINTAIN_EVERY, async || Ok(apply_retention().await?))
+            .name("duckdb-retention")
+            .when(Host::is_server);
+        app.ticks()
+            .every(MAINTAIN_EVERY, async || Ok(compact_when_due().await?))
+            .name("duckdb-compaction")
+            .when(Host::is_server);
         commands::register(app.commands());
     }
 
@@ -147,28 +190,90 @@ impl ServiceProvider for DuckDbServiceProvider {
 }
 
 /// Opens every connection, so the server holds its files from the start and the default one
-/// runs its pending migrations. A file another process holds is logged the first time and then
-/// once an hour, not on every try.
+/// runs its pending migrations. A connection that doesn't open, because another process holds
+/// its file or a migration fails, is logged the first time and then once an hour while the
+/// error stays the same, not on every try.
 async fn open() -> Result<()> {
     let manager = manager().await?;
     for name in manager.connections() {
         match manager.database(name).await {
-            Ok(_) if manager.opened_after_lock(name) => {
-                tracing::info!(connection = name, "DuckDB opened the file that another process held");
+            Ok(_) if manager.recovered(name) => {
+                tracing::info!(
+                    connection = name,
+                    "DuckDB opened the connection that failed to open before"
+                );
             }
             Ok(_) => {}
-            Err(error @ Error::Locked { .. }) => {
-                if manager.should_log_locked(name, LOCKED_LOG_EVERY) {
-                    tracing::warn!(
-                        connection = name,
-                        "{error}; the server tries again every {OPEN_EVERY:?}, and logs this again in \
-                         {LOCKED_LOG_EVERY:?} if it still can't open it"
-                    );
-                }
-            }
-            Err(error) => return Err(error),
+            Err(error) => log_failure(&manager, name, &error),
         }
     }
+
+    Ok(())
+}
+
+/// Logs that the connection `name` didn't open, unless it was logged lately with the same error.
+fn log_failure(manager: &Manager, name: &str, error: &Error) {
+    if !manager.should_log_failure(name, error, FAILURE_LOG_EVERY) {
+        return;
+    }
+    let again = format!(
+        "the server tries again every {OPEN_EVERY:?}, and logs this again in {FAILURE_LOG_EVERY:?} if it still \
+         fails the same way"
+    );
+    if matches!(error, Error::Locked { .. }) {
+        tracing::warn!(connection = name, "{error}; {again}");
+    } else {
+        tracing::error!(connection = name, "{error}; {again}");
+    }
+}
+
+/// Runs the retention rules that are due on the default connection, when the server holds it.
+async fn apply_retention() -> Result<()> {
+    let manager = manager().await?;
+    let rules = manager.due_retention();
+    if rules.is_empty() {
+        return Ok(());
+    }
+    // A connection that doesn't open is the open tick's to log.
+    let Ok(database) = manager.database(manager.default_connection()).await else {
+        return Ok(());
+    };
+
+    let now = laravel::now().timestamp();
+    let outcomes = database
+        .run(Lane::Writer, move |connection| retain(connection, &rules, now))
+        .await?;
+    for (table, outcome) in outcomes {
+        match outcome {
+            Ok(0) => {}
+            Ok(deleted) => tracing::info!(
+                table,
+                deleted,
+                "DuckDB retention deleted {deleted} old rows from `{table}`"
+            ),
+            Err(error) => tracing::error!(table, "DuckDB retention of `{table}` failed: {error}"),
+        }
+    }
+
+    Ok(())
+}
+
+/// Compacts the default connection's file when `compaction` is set and it's due, and the
+/// server holds it.
+async fn compact_when_due() -> Result<()> {
+    let manager = manager().await?;
+    if !manager.compaction_due()? || manager.database(manager.default_connection()).await.is_err() {
+        return Ok(());
+    }
+
+    let compacted = manager.compact(manager.default_connection()).await?;
+    tracing::info!(
+        before = compacted.before,
+        after = compacted.after,
+        "DuckDB compacted its file from {} to {} bytes",
+        compacted.before,
+        compacted.after
+    );
 
     Ok(())
 }

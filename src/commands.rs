@@ -1,7 +1,8 @@
 //! The console commands: `duckdb:migrate`, `duckdb:migrate:status`, `duckdb:migrate:fresh` and
-//! `make:duckdb-migration`, in the shapes of Laravel Rust's `migrate` commands.
+//! `make:duckdb-migration`, in the shapes of Laravel Rust's `migrate` commands, and
+//! `duckdb:status`, `duckdb:summarize`, `duckdb:compact` and `duckdb:extensions:install`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
@@ -10,19 +11,37 @@ use laravel::ErrorContext as _;
 use laravel::console::{Commands, Console, clap};
 use laravel::str::Str as _;
 
-use crate::Error;
+use crate::database::{Lane, blocking, standalone};
+use crate::maintenance::{size, wal};
 use crate::manager::manager;
+use crate::query::read_rows;
+use crate::sql::{self, is_table_name};
+use crate::{Error, Result, extension};
 
-/// What a command that another process's lock stopped prints after the error.
+/// What a migration command that another process's lock stopped prints after the error.
 const LOCKED_HINT: &str = "The server runs the pending DuckDB migrations itself as it opens the file, so \
                            restarting it runs them. To run this command, stop the server first.";
+
+/// What another command that the lock stopped prints after the error.
+const HELD_HINT: &str = "The server holds the DuckDB file, so only it can work on it. To run this command, stop \
+                         the server first.";
+
+/// What `duckdb:compact` prints when the lock stopped it.
+const COMPACT_HINT: &str = "The server compacts the file itself when `compaction` is set on its DuckDB builder. \
+                            To run this command, stop the server first.";
 
 pub(crate) fn register(commands: &mut Commands) {
     commands
         .add::<Migrate>()
-        .add::<Status>()
+        .add::<MigrateStatus>()
         .add::<Fresh>()
-        .add::<MakeMigration>();
+        .add::<MakeMigration>()
+        .add::<Status>()
+        .add::<Summarize>()
+        .add::<Compact>()
+        .add::<InstallExtensions>();
+    #[cfg(feature = "app-database")]
+    commands.add::<crate::archive::Archive>();
 }
 
 /// Run the pending DuckDB migrations.
@@ -80,16 +99,17 @@ fn report(console: &mut Console, ran: crate::Result<usize>) -> laravel::Result<u
         Ok(0) => console.info("No pending migrations found."),
         Ok(1) => console.success("1 migration ran."),
         Ok(ran) => console.success(format!("{ran} migrations ran.")),
-        Err(error @ Error::Locked { .. }) => return Ok(locked(console, &error)),
+        Err(error @ Error::Locked { .. }) => return Ok(locked(console, &error, LOCKED_HINT)),
         Err(error) => return Err(error.into()),
     }
 
     Ok(0)
 }
 
-fn locked(console: &mut Console, error: &Error) -> u8 {
+/// Prints the error of a file another process holds, and `hint`; the command's exit code.
+fn locked(console: &mut Console, error: &Error, hint: &str) -> u8 {
     console.error(error.to_string());
-    console.info(LOCKED_HINT);
+    console.info(hint);
 
     1
 }
@@ -97,15 +117,15 @@ fn locked(console: &mut Console, error: &Error) -> u8 {
 /// List the DuckDB migrations and whether they ran.
 #[derive(clap::Parser)]
 #[command(name = "duckdb:migrate:status")]
-struct Status;
+struct MigrateStatus;
 
 #[laravel::console::command]
-impl Status {
+impl MigrateStatus {
     async fn handle(self, console: &mut Console) -> laravel::Result<u8> {
         let manager = manager().await?;
         let ran = match manager.ran().await {
             Ok(ran) => ran,
-            Err(error @ Error::Locked { .. }) => return Ok(locked(console, &error)),
+            Err(error @ Error::Locked { .. }) => return Ok(locked(console, &error, LOCKED_HINT)),
             Err(error) => return Err(error.into()),
         };
         let latest = ran.iter().map(|ran| ran.name.as_str()).max();
@@ -141,6 +161,251 @@ impl Status {
             rows.iter()
                 .map(|(name, (batch, status))| [*name, batch.as_str(), *status]),
         );
+
+        Ok(0)
+    }
+}
+
+/// Show the DuckDB version, the file and its write-ahead log, the tables and their rows, and the
+/// pending migrations.
+#[derive(clap::Parser)]
+#[command(name = "duckdb:status")]
+struct Status {
+    /// The connection, instead of the default one.
+    #[arg(long)]
+    connection: Option<String>,
+}
+
+/// What `duckdb:status` reads from an open database.
+struct Inside {
+    version: String,
+    tables: Vec<(String, i64)>,
+    ran: BTreeSet<String>,
+}
+
+#[laravel::console::command]
+impl Status {
+    async fn handle(self, console: &mut Console) -> laravel::Result<u8> {
+        let manager = manager().await?;
+        let name = self.connection.as_deref().unwrap_or(manager.default_connection());
+        let mut rows = vec![["Connection".to_owned(), name.to_owned()]];
+        if let Some(path) = manager.file(name)? {
+            rows.push([
+                "File".to_owned(),
+                format!("{} ({})", path.display(), bytes(size(&path))),
+            ]);
+            rows.push(["Write-ahead log".to_owned(), bytes(size(&wal(&path)))]);
+        } else {
+            rows.push(["File".to_owned(), "none: in memory".to_owned()]);
+        }
+
+        let inside = match manager.inspect(name, read_inside).await {
+            Ok(inside) => inside,
+            Err(error @ Error::Locked { .. }) => {
+                console.table(["", ""], rows);
+                return Ok(locked(console, &error, HELD_HINT));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        rows.insert(0, ["DuckDB".to_owned(), inside.version]);
+        if name == manager.default_connection() {
+            let pending = manager
+                .migrations()
+                .by_name()
+                .into_keys()
+                .filter(|migration| !inside.ran.contains(*migration))
+                .count();
+            rows.push(["Pending migrations".to_owned(), pending.to_string()]);
+        }
+        if let Some(queued) = manager.queued_rows(name) {
+            rows.push(["Appended rows waiting".to_owned(), queued.to_string()]);
+        }
+        console.table(["", ""], rows);
+
+        if inside.tables.is_empty() {
+            console.info("No tables.");
+            return Ok(0);
+        }
+        console.table(
+            ["Table", "Rows"],
+            inside.tables.into_iter().map(|(name, rows)| [name, rows.to_string()]),
+        );
+
+        Ok(0)
+    }
+}
+
+fn read_inside(connection: &duckdb::Connection) -> Result<Inside> {
+    let version = connection.query_row("SELECT version()", [], |row| row.get(0))?;
+    let mut statement = connection.prepare(
+        "SELECT schema_name, table_name FROM duckdb_tables() \
+         WHERE database_name = current_database() AND NOT internal ORDER BY schema_name, table_name",
+    )?;
+    let names = statement
+        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let mut tables = Vec::with_capacity(names.len());
+    for (schema, name) in names {
+        let label = if schema == "main" {
+            name.clone()
+        } else {
+            format!("{schema}.{name}")
+        };
+        let rows = connection.query_row(
+            &format!("SELECT count(*) FROM {}", sql::table(&format!("{schema}.{name}"))),
+            [],
+            |row| row.get(0),
+        )?;
+        tables.push((label, rows));
+    }
+    let ran = crate::migrations::ran(connection)?
+        .into_iter()
+        .map(|ran| ran.name)
+        .collect();
+
+    Ok(Inside { version, tables, ran })
+}
+
+/// `bytes` for people, such as `12.3 MB`.
+fn bytes(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    if bytes < 1000 {
+        return format!("{bytes} B");
+    }
+    #[expect(clippy::cast_precision_loss, reason = "one decimal is shown")]
+    let mut amount = bytes as f64 / 1000.0;
+    let mut unit = 0;
+    while amount >= 1000.0 && unit < UNITS.len() - 1 {
+        amount /= 1000.0;
+        unit += 1;
+    }
+
+    format!("{amount:.1} {}", UNITS[unit])
+}
+
+/// Print DuckDB's summary of a table or a query: each column's type, range, distinct values,
+/// average, quartiles, count and nulls.
+#[derive(clap::Parser)]
+#[command(name = "duckdb:summarize")]
+struct Summarize {
+    /// A table, such as `events`, or a query that starts with SELECT, FROM or WITH.
+    target: String,
+    /// The connection, instead of the default one.
+    #[arg(long)]
+    connection: Option<String>,
+}
+
+/// The columns of `SUMMARIZE` and their headers.
+const SUMMARY: [(&str, &str); 12] = [
+    ("column_name", "Column"),
+    ("column_type", "Type"),
+    ("min", "Min"),
+    ("max", "Max"),
+    ("approx_unique", "Unique"),
+    ("avg", "Average"),
+    ("std", "Std. dev."),
+    ("q25", "25%"),
+    ("q50", "50%"),
+    ("q75", "75%"),
+    ("count", "Count"),
+    ("null_percentage", "Null %"),
+];
+
+#[laravel::console::command]
+impl Summarize {
+    async fn handle(self, console: &mut Console) -> laravel::Result<u8> {
+        let target = self.target.trim();
+        let first = target.split_whitespace().next().unwrap_or_default();
+        let is_query = ["SELECT", "FROM", "WITH"]
+            .iter()
+            .any(|keyword| first.eq_ignore_ascii_case(keyword));
+        let sql = if is_query {
+            format!("SUMMARIZE {}", target.trim_end_matches(';'))
+        } else if is_table_name(target) {
+            format!("SUMMARIZE {}", sql::table(target))
+        } else {
+            return Err(laravel::Error::msg(format!(
+                "`{target}` is neither a table name nor a query that starts with SELECT, FROM or WITH"
+            )));
+        };
+
+        let database = match crate::query::database(self.connection.as_deref()).await {
+            Ok(database) => database,
+            Err(error @ Error::Locked { .. }) => return Ok(locked(console, &error, HELD_HINT)),
+            Err(error) => return Err(error.into()),
+        };
+        let rows = database
+            .run(Lane::Heavy, move |connection| {
+                read_rows(connection, &sql, Vec::new(), None)
+            })
+            .await?;
+        console.table(
+            SUMMARY.map(|(_, header)| header),
+            rows.iter().map(|row| SUMMARY.map(|(column, _)| row.text(column))),
+        );
+
+        Ok(0)
+    }
+}
+
+/// Copy the DuckDB file into a new one without the space deleted rows left, and put it in place.
+#[derive(clap::Parser)]
+#[command(name = "duckdb:compact")]
+struct Compact {
+    /// The connection, instead of the default one.
+    #[arg(long)]
+    connection: Option<String>,
+}
+
+#[laravel::console::command]
+impl Compact {
+    async fn handle(self, console: &mut Console) -> laravel::Result<u8> {
+        let manager = manager().await?;
+        let name = self.connection.as_deref().unwrap_or(manager.default_connection());
+        console.step("Compacting...");
+        let compacted = match manager.compact(name).await {
+            Ok(compacted) => compacted,
+            Err(error @ Error::Locked { .. }) => return Ok(locked(console, &error, COMPACT_HINT)),
+            Err(error) => return Err(error.into()),
+        };
+        console.success(format!(
+            "Compacted from {} to {}.",
+            bytes(compacted.before),
+            bytes(compacted.after)
+        ));
+
+        Ok(0)
+    }
+}
+
+/// Download the DuckDB extensions the connections load, ahead of time, such as at deploy.
+#[derive(clap::Parser)]
+#[command(name = "duckdb:extensions:install")]
+struct InstallExtensions;
+
+#[laravel::console::command]
+impl InstallExtensions {
+    async fn handle(self, console: &mut Console) -> laravel::Result<u8> {
+        let manager = manager().await?;
+        let extensions = manager.config().extensions();
+        if extensions.is_empty() {
+            console.info("No DuckDB extensions are enabled.");
+            return Ok(0);
+        }
+
+        for extension in extensions {
+            let directory = manager.extension_directory();
+            let installed = blocking(move || {
+                let connection = standalone(directory.as_deref())?;
+                extension::install(&connection, extension)
+            })
+            .await?;
+            if installed {
+                console.success(format!("Installed `{extension}`."));
+            } else {
+                console.info(format!("`{extension}` is installed already."));
+            }
+        }
 
         Ok(0)
     }

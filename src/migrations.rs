@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use crate::database::{Database, Lane};
 use crate::query::Connection;
+use crate::sql::identifier;
 use crate::transaction::{Transaction, run_once};
 use crate::{Error, Result};
 
@@ -281,9 +282,4 @@ fn depth(table: &str, references: &[(String, String)], limit: usize) -> usize {
         .map(|(from, _)| 1 + depth(from, references, limit - 1))
         .max()
         .unwrap_or(0)
-}
-
-/// `name` quoted as an identifier.
-fn identifier(name: &str) -> String {
-    format!("\"{}\"", name.replace('"', "\"\""))
 }

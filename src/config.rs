@@ -1,6 +1,6 @@
 //! The `DuckDbConfig` section: the named DuckDB connections and their settings.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
@@ -8,6 +8,8 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use laravel::config::Env;
+
+use crate::Extension;
 
 /// The name of the connection that [`DuckDbConfig::from_env`] reads from `DUCKDB_*` variables.
 pub(crate) const DEFAULT_CONNECTION: &str = "default";
@@ -27,6 +29,9 @@ pub(crate) const DEFAULT_CONNECTION: &str = "default";
 /// | `DUCKDB_FLUSH_EVERY` | `1` | longest an [`append`](crate::append)ed row waits before it's written, in whole seconds |
 /// | `DUCKDB_FLUSH_ROWS` | `10000` | appended rows that are written at once, without waiting for `DUCKDB_FLUSH_EVERY` |
 /// | `DUCKDB_QUEUE_ROWS` | `100000` | appended rows that may wait for the writer; more fail with [`Error::QueueFull`](crate::Error::QueueFull) |
+/// | `DUCKDB_EXTENSIONS` | none | [`Extension`]s to load, separated by commas, such as `postgres,icu` |
+/// | `DUCKDB_EXTENSION_DIRECTORY` | DuckDB's own (`~/.duckdb/extensions`) | where extensions are installed and loaded from, relative to the application's root |
+/// | `DUCKDB_ATTACH_APP_DATABASE` | `false` | attaches the application's own database as `app` when the file opens, with the `postgres`, `sqlite` or `mysql` feature |
 ///
 /// Add more connections in `with_config`:
 ///
@@ -49,6 +54,12 @@ pub struct DuckDbConfig {
     pub default: String,
     /// Every connection, by name.
     pub connections: BTreeMap<String, ConnectionConfig>,
+    /// Where DuckDB installs and finds its extensions, relative to the application's root unless
+    /// absolute; `None` leaves DuckDB's own, `~/.duckdb/extensions`.
+    pub extension_directory: Option<PathBuf>,
+    /// The directories [`export`](crate::export) may write into, relative to the application's
+    /// root unless absolute.
+    pub allowed_directories: Vec<PathBuf>,
 }
 
 impl Default for DuckDbConfig {
@@ -56,6 +67,8 @@ impl Default for DuckDbConfig {
         let mut config = Self {
             default: DEFAULT_CONNECTION.to_owned(),
             connections: BTreeMap::new(),
+            extension_directory: None,
+            allowed_directories: vec![PathBuf::from("storage/app/exports")],
         };
         config.add_connection(DEFAULT_CONNECTION, ConnectionConfig::default());
 
@@ -73,6 +86,7 @@ impl DuckDbConfig {
         config
             .connections
             .insert(DEFAULT_CONNECTION.to_owned(), ConnectionConfig::from_env(env));
+        config.extension_directory = env.get("DUCKDB_EXTENSION_DIRECTORY");
 
         config
     }
@@ -82,6 +96,22 @@ impl DuckDbConfig {
         self.connections.insert(name.into(), connection);
 
         self
+    }
+
+    /// Lets [`export`](crate::export) write into `directory` and the directories below it. The
+    /// default is `storage/app/exports`.
+    pub fn allow_directory(&mut self, directory: impl Into<PathBuf>) -> &mut Self {
+        self.allowed_directories.push(directory.into());
+
+        self
+    }
+
+    /// Every extension some connection loads, in name order.
+    pub(crate) fn extensions(&self) -> BTreeSet<Extension> {
+        self.connections
+            .values()
+            .flat_map(|connection| connection.extensions.iter().copied())
+            .collect()
     }
 }
 
@@ -111,6 +141,13 @@ pub struct ConnectionConfig {
     /// Appended rows that may wait for the writer. An append that doesn't fit fails with
     /// [`Error::QueueFull`](crate::Error::QueueFull).
     pub queue_rows: NonZeroUsize,
+    /// The extensions loaded as the database opens. Each must be installed first, with
+    /// `duckdb:extensions:install`: DuckDB never downloads one by itself here.
+    pub extensions: BTreeSet<Extension>,
+    /// Whether the application's own database is attached as `app` as the database opens, as
+    /// [`attach_app_database`](crate::attach_app_database) does.
+    #[cfg(feature = "app-database")]
+    pub attach_app_database: bool,
 }
 
 impl Default for ConnectionConfig {
@@ -145,6 +182,9 @@ impl ConnectionConfig {
             flush_every: Duration::from_secs(1),
             flush_rows: NonZeroUsize::MIN.saturating_add(9_999),
             queue_rows: NonZeroUsize::MIN.saturating_add(99_999),
+            extensions: BTreeSet::new(),
+            #[cfg(feature = "app-database")]
+            attach_app_database: false,
         }
     }
 
@@ -165,6 +205,13 @@ impl ConnectionConfig {
             flush_every: flush_every.unwrap_or(defaults.flush_every),
             flush_rows: env.get("DUCKDB_FLUSH_ROWS").unwrap_or(defaults.flush_rows),
             queue_rows: env.get("DUCKDB_QUEUE_ROWS").unwrap_or(defaults.queue_rows),
+            extensions: env
+                .get::<Extensions>("DUCKDB_EXTENSIONS")
+                .map_or(defaults.extensions, |extensions| extensions.0),
+            #[cfg(feature = "app-database")]
+            attach_app_database: env
+                .get("DUCKDB_ATTACH_APP_DATABASE")
+                .unwrap_or(defaults.attach_app_database),
         }
     }
 
@@ -241,6 +288,43 @@ impl ConnectionConfig {
         self.queue_rows = rows;
 
         self
+    }
+
+    /// Loads `extension` as the database opens. Install it first with
+    /// `duckdb:extensions:install`; until then, the database doesn't open, with
+    /// [`Error::ExtensionNotInstalled`](crate::Error::ExtensionNotInstalled).
+    #[must_use]
+    pub fn extension(mut self, extension: Extension) -> Self {
+        self.extensions.insert(extension);
+
+        self
+    }
+
+    /// Attaches the application's own database as `app`, read-only, as the database opens, as
+    /// [`attach_app_database`](crate::attach_app_database) does.
+    #[cfg(feature = "app-database")]
+    #[must_use]
+    pub const fn attach_app_database(mut self) -> Self {
+        self.attach_app_database = true;
+
+        self
+    }
+}
+
+/// `DUCKDB_EXTENSIONS`: extensions separated by commas.
+struct Extensions(BTreeSet<Extension>);
+
+impl FromStr for Extensions {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        value
+            .split(',')
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::parse)
+            .collect::<Result<_, _>>()
+            .map(Self)
     }
 }
 

@@ -122,6 +122,11 @@ impl Writer {
         })
     }
 
+    /// Appended rows in the queue.
+    pub(crate) fn queued_rows(&self) -> usize {
+        self.shared.queued.load(Ordering::SeqCst)
+    }
+
     /// Queues a write.
     pub(crate) fn write(&self, job: Job) -> Result<()> {
         self.send(Message::Write(job))
@@ -504,7 +509,7 @@ fn end(connection: &duckdb::Connection, outcome: Outcome) -> Result<()> {
 
 /// Writes everything in the write-ahead log into the file. A checkpoint fails while another
 /// write is active; it's tried a few times, then forced, which waits for those writes.
-fn checkpoint(connection: &duckdb::Connection) -> Result<()> {
+pub(crate) fn checkpoint(connection: &duckdb::Connection) -> Result<()> {
     for _ in 0..3 {
         if connection.execute_batch("CHECKPOINT").is_ok() {
             return Ok(());

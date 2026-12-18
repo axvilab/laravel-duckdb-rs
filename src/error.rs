@@ -6,6 +6,8 @@ use std::time::Duration;
 
 use laravel::errors::Status;
 
+use crate::Extension;
+
 /// A result whose error is a [`Error`].
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
@@ -56,6 +58,18 @@ pub enum Error {
     DuplicateMigrations(Vec<String>),
     /// No connection has this name in [`DuckDbConfig`](crate::DuckDbConfig).
     UnknownConnection(String),
+    /// The extension isn't installed, so the database that loads it didn't open. Install it
+    /// with `duckdb:extensions:install`.
+    ExtensionNotInstalled(Extension),
+    /// The work needs an extension the connection doesn't load: add it with
+    /// [`ConnectionConfig::extension`](crate::ConnectionConfig::extension) or
+    /// `DUCKDB_EXTENSIONS`.
+    ExtensionNotEnabled(Extension),
+    /// The application's own database can't be attached, with the reason.
+    AppDatabase(String),
+    /// The path is outside the directories that [`export`](crate::export) may write into; add
+    /// its directory with [`DuckDbConfig::allow_directory`](crate::DuckDbConfig::allow_directory).
+    PathNotAllowed(PathBuf),
     /// A column is missing or its value doesn't read as the type asked for.
     Decode {
         /// The column, by name or position, as it was asked for.
@@ -149,6 +163,21 @@ impl fmt::Display for Error {
                 names.join("`, `")
             ),
             Self::UnknownConnection(name) => write!(f, "there's no DuckDB connection named `{name}`"),
+            Self::ExtensionNotInstalled(extension) => write!(
+                f,
+                "the DuckDB extension `{extension}` isn't installed; install it with `duckdb:extensions:install`"
+            ),
+            Self::ExtensionNotEnabled(extension) => write!(
+                f,
+                "the DuckDB extension `{extension}` isn't enabled; add `.extension(Extension::{extension:?})` to the \
+                 connection, or `{extension}` to `DUCKDB_EXTENSIONS`"
+            ),
+            Self::AppDatabase(message) => write!(f, "the application's database can't be attached: {message}"),
+            Self::PathNotAllowed(path) => write!(
+                f,
+                "{} isn't in a directory DuckDB may export into; allow it with `DuckDbConfig::allow_directory`",
+                path.display()
+            ),
             Self::Decode { column, message } => write!(f, "the DuckDB column `{column}` can't be read: {message}"),
             Self::Query(message) => f.write_str(message),
         }

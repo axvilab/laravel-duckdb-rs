@@ -52,26 +52,56 @@
 //! DuckDB's appender, every `DUCKDB_FLUSH_EVERY` or `DUCKDB_FLUSH_ROWS`, whichever comes first.
 //! [`flush`] waits until they're written. A crash loses the rows not written yet; a server that
 //! stops normally writes them all, within its `SERVER_SHUTDOWN_TIMEOUT`.
+//!
+//! # Retention and compaction
+//!
+//! [`Retention`] rules delete old rows in the server, and [`DuckDb::compaction`] copies the file
+//! into a new one without the space they left; `duckdb:compact` does that by hand.
+//!
+//! # The application's database
+//!
+//! With the `postgres`, `sqlite` or `mysql` feature, `attach_app_database` attaches the
+//! application's own database as `app`, read-only, and `duckdb:archive` moves a table's old rows
+//! from it into Parquet files. DuckDB loads only the [`Extension`]s the config names, installed
+//! ahead of time with `duckdb:extensions:install`.
+//!
+//! # Exports
+//!
+//! [`export`] writes a query's rows into a Parquet, CSV or JSON file inside the directories
+//! [`DuckDbConfig::allow_directory`] allows.
 
 mod app;
 mod append;
+#[cfg(feature = "app-database")]
+mod archive;
+#[cfg(feature = "app-database")]
+mod attach;
 mod commands;
 mod config;
 mod database;
 mod error;
+mod export;
+mod extension;
 mod job;
+mod maintenance;
 mod manager;
 mod migrations;
 mod query;
 mod row;
+mod sql;
 mod transaction;
 mod value;
 mod writer;
 
 pub use crate::app::{DuckDb, DuckDbRegistrar, RegistersDuckDb, close, is_owner};
 pub use crate::append::{IntoRow, append, flush};
+#[cfg(feature = "app-database")]
+pub use crate::attach::attach_app_database;
 pub use crate::config::{AccessMode, ConnectionConfig, DuckDbConfig, MemoryLimit, Storage};
 pub use crate::error::{Error, Result};
+pub use crate::export::{Format, export};
+pub use crate::extension::Extension;
+pub use crate::maintenance::{Retention, RetentionTable};
 pub use crate::migrations::Migrations;
 #[doc(hidden)]
 pub use crate::migrations::{Migration as __Migration, Step as __Step, StepFuture as __StepFuture};
@@ -151,4 +181,8 @@ pub use laravel_duckdb_macros::query;
 ///
 /// Migrations only run forward: there's no `down`. Add the directory to `build.rs`, so a new
 /// file rebuilds the crate: `println!("cargo::rerun-if-changed=database/duckdb");`.
+///
+/// A migration's queries reach the database that's opening because they run in the
+/// migration's task. Don't query DuckDB from a task the migration starts with `tokio::spawn`:
+/// that query waits for the open, which waits for the migration, which never ends.
 pub use laravel_duckdb_macros::migrations;

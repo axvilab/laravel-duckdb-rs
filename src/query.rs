@@ -201,6 +201,18 @@ impl Query<'_> {
             .await
     }
 
+    /// Runs `COPY (query) TO destination` on the heavy readers, or in the query's
+    /// transaction, and returns how many rows it wrote.
+    pub(crate) async fn copy_to(mut self, destination: String) -> Result<u64> {
+        let (sql, params) = self.prepared()?;
+        let sql = format!("COPY ({}) TO {destination}", sql.trim().trim_end_matches(';'));
+        self.run(Lane::Heavy, move |connection| {
+            let written = connection.prepare(&sql)?.execute(duckdb::params_from_iter(params))?;
+            Ok(u64::try_from(written).unwrap_or(u64::MAX))
+        })
+        .await
+    }
+
     /// Reads at most `limit` rows, or every row.
     async fn fetch(mut self, limit: Option<usize>) -> Result<Vec<Row>> {
         let lane = if self.heavy { Lane::Heavy } else { Lane::Reader };
@@ -249,7 +261,12 @@ pub(crate) async fn database(name: Option<&str>) -> Result<Arc<Database>> {
     manager.database(name.unwrap_or(manager.default_connection())).await
 }
 
-fn read_rows(connection: &duckdb::Connection, sql: &str, params: Vec<Value>, limit: Option<usize>) -> Result<Vec<Row>> {
+pub(crate) fn read_rows(
+    connection: &duckdb::Connection,
+    sql: &str,
+    params: Vec<Value>,
+    limit: Option<usize>,
+) -> Result<Vec<Row>> {
     let mut statement = connection.prepare(sql)?;
     let mut rows = statement.query(duckdb::params_from_iter(params))?;
     let columns: Arc<[String]> = rows

@@ -15,16 +15,31 @@ keywords = ["laravel", "duckdb", "analytics", "database", "olap"]
 categories = ["database", "web-programming"]
 include = ["src/**", "Cargo.toml", "README.md", "LICENSE-MIT", "LICENSE-APACHE", "CHANGELOG.md"]
 
+[features]
+## Attaching the application's own database, and `duckdb:archive`, for an application on PostgreSQL.
+postgres = ["app-database", "laravel-rust/database-postgres"]
+## The same for an application on SQLite.
+sqlite = ["app-database", "laravel-rust/database-sqlite"]
+## The same for an application on MySQL or MariaDB.
+mysql = ["app-database", "laravel-rust/database-mysql"]
+## What the three above share; turn on one of them instead.
+app-database = ["laravel-rust/database", "dep:url", "dep:percent-encoding"]
+
+[package.metadata.docs.rs]
+all-features = true
+
 [dependencies]
 laravel-duckdb-macros = { version = "=0.1.0", path = "macros" }
 laravel-rust = { version = "0.4", default-features = false }
-duckdb = { version = "~1.20001.0", features = ["bundled", "json"] }
+duckdb = { version = "~1.20001.0", features = ["bundled", "json", "parquet"] }
 tokio = { version = "1", features = ["sync", "time", "rt"] }
 jiff = "1"
 uuid = "1"
 serde = "1"
 serde_json = "1"
 tracing = "0.1"
+url = { version = "2", optional = true }
+percent-encoding = { version = "2", optional = true }
 
 [dev-dependencies]
 laravel-rust = { version = "0.4", default-features = false }

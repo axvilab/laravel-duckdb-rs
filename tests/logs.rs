@@ -3,6 +3,7 @@
 mod common;
 
 use std::fmt::Write as _;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -11,6 +12,11 @@ use laravel_duckdb::{self as duck, ConnectionConfig, Error};
 use tracing::field::{Field, Visit};
 use tracing_subscriber::layer::{Context, SubscriberExt};
 use tracing_subscriber::{Layer, Registry};
+
+laravel_duckdb::migrations!(fn failing = "tests/fixtures/duckdb/failing");
+
+/// Whether the `failing` migration fails: here, always.
+static TOTALS_FAIL: AtomicBool = AtomicBool::new(true);
 
 /// Every event logged in this process, as `LEVEL field=value ...`.
 #[derive(Clone, Default)]
@@ -68,7 +74,7 @@ async fn a_held_file_is_logged_once_not_on_every_try() {
     let while_held = logged("held.duckdb");
     holder.scope(async || duck::close().await).await.unwrap();
     server.tick("duckdb-open").await.unwrap();
-    let opened = logged("opened the file that another process held");
+    let opened = logged("opened the connection that failed to open before");
 
     assert!(
         tries.iter().all(Result::is_ok),
@@ -79,6 +85,27 @@ async fn a_held_file_is_logged_once_not_on_every_try() {
     assert!(while_held[0].contains("open in another process"), "{while_held:?}");
     assert_eq!(opened.len(), 1, "{opened:?}");
     server.scope(async || duck::close().await).await.unwrap();
+}
+
+#[laravel::test]
+async fn a_failing_migration_is_logged_once_not_on_every_try() {
+    logged("");
+    let server = common::configure_with([("DUCKDB_PATH", ":memory:")], |duck| {
+        duck.migrations(failing());
+    })
+    .create();
+
+    let tries = [
+        server.tick("duckdb-open").await,
+        server.tick("duckdb-open").await,
+        server.tick("duckdb-open").await,
+    ];
+    let failed = logged("the totals are broken");
+
+    assert!(tries.iter().all(Result::is_ok), "{tries:?}");
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert!(failed[0].starts_with("ERROR"), "{failed:?}");
+    assert!(failed[0].contains("tries again every"), "{failed:?}");
 }
 
 fn short_shutdown() -> Application {

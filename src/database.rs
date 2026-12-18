@@ -13,6 +13,7 @@ use duckdb::{Config, InterruptHandle};
 use tokio::sync::mpsc;
 
 use crate::config::ConnectionConfig;
+use crate::extension;
 use crate::job::{Job, Pending, job, lock};
 use crate::writer::{Batch, Step, Writer};
 use crate::{Error, Result};
@@ -48,10 +49,14 @@ struct Lanes {
 impl Database {
     /// Opens the database and starts its threads. Blocking: it may replay the write-ahead log.
     ///
-    /// `path` is the file's absolute path, or `None` for a database in memory.
-    pub(crate) fn open(config: &ConnectionConfig, path: Option<&Path>) -> Result<Self> {
+    /// `path` is the file's absolute path, or `None` for a database in memory; extensions come
+    /// from `extensions`, DuckDB's own directory when `None`.
+    pub(crate) fn open(config: &ConnectionConfig, path: Option<&Path>, extensions: Option<&Path>) -> Result<Self> {
         let claim = path.map(FileClaim::take).transpose()?;
-        let connection = connect(config, path)?;
+        let connection = connect(config, path, extensions)?;
+        for extension in &config.extensions {
+            extension::load(&connection, *extension)?;
+        }
         let closing = Arc::new(AtomicBool::new(false));
         let readers = Workers::start("duckdb-read", &connection, config.readers.get(), &closing)?;
         let heavy = Workers::start("duckdb-heavy", &connection, config.heavy_readers.get(), &closing)?;
@@ -91,6 +96,11 @@ impl Database {
     /// Queues rows for the writer to append.
     pub(crate) fn append(&self, batch: Batch) -> Result<()> {
         self.with_lanes(|lanes| lanes.writer.append(batch))
+    }
+
+    /// Appended rows waiting for the writer.
+    pub(crate) fn queued_rows(&self) -> Result<usize> {
+        self.with_lanes(|lanes| Ok(lanes.writer.queued_rows()))
     }
 
     /// Waits until everything queued for the writer before it is written.
@@ -172,9 +182,33 @@ impl Drop for FileClaim {
     }
 }
 
+/// The settings every DuckDB database here opens with: extensions are never downloaded or
+/// loaded by themselves, and come from `extensions` when it's set.
+pub(crate) fn settings(extensions: Option<&Path>) -> Result<Config> {
+    let settings = Config::default().enable_autoload_extension(false)?;
+    let Some(directory) = extensions else {
+        return Ok(settings);
+    };
+
+    Ok(settings.with("extension_directory", directory.to_string_lossy())?)
+}
+
+/// A database of its own in memory, for work that needs no file, such as installing
+/// extensions or copying one database into another.
+pub(crate) fn standalone(extensions: Option<&Path>) -> Result<duckdb::Connection> {
+    Ok(duckdb::Connection::open_in_memory_with_flags(settings(extensions)?)?)
+}
+
+/// Runs blocking DuckDB work on Tokio's blocking threads.
+pub(crate) async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|error| Error::Query(format!("a DuckDB task failed: {error}")))?
+}
+
 /// Opens the first connection with the configured settings.
-fn connect(config: &ConnectionConfig, path: Option<&Path>) -> Result<duckdb::Connection> {
-    let mut settings = Config::default().access_mode(config.access_mode.to_duckdb())?;
+fn connect(config: &ConnectionConfig, path: Option<&Path>, extensions: Option<&Path>) -> Result<duckdb::Connection> {
+    let mut settings = settings(extensions)?.access_mode(config.access_mode.to_duckdb())?;
     if let Some(threads) = config.threads {
         settings = settings.threads(i64::try_from(threads.get()).unwrap_or(i64::MAX))?;
     }

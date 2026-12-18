@@ -106,6 +106,15 @@ impl Row {
     }
 
     /// The value at `position`, for [`Decode`] implementations.
+    /// The column named `column` as text for a person, such as a table cell; empty for NULL or
+    /// a missing column.
+    pub(crate) fn text(&self, column: &str) -> String {
+        self.columns
+            .iter()
+            .position(|name| name == column)
+            .map_or_else(String::new, |position| cell(&self.values[position]))
+    }
+
     pub(crate) fn raw(&self, position: usize) -> Result<&Value> {
         self.values.get(position).ok_or_else(|| {
             Error::decode(
@@ -199,3 +208,25 @@ tuple_from_row!(
     (A 0, B 1, C 2, D 3, E 4, F 5, G 6),
     (A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7)
 );
+
+/// `value` as a table cell.
+fn cell(value: &Value) -> String {
+    match value {
+        Value::Null => String::new(),
+        Value::Boolean(value) => value.to_string(),
+        Value::TinyInt(value) => value.to_string(),
+        Value::SmallInt(value) => value.to_string(),
+        Value::Int(value) => value.to_string(),
+        Value::BigInt(value) => value.to_string(),
+        Value::HugeInt(value) => value.to_string(),
+        Value::UTinyInt(value) => value.to_string(),
+        Value::USmallInt(value) => value.to_string(),
+        Value::UInt(value) => value.to_string(),
+        Value::UBigInt(value) => value.to_string(),
+        Value::Float(value) => value.to_string(),
+        Value::Double(value) => value.to_string(),
+        Value::Decimal(value) => value.to_string(),
+        Value::Text(value) => value.clone(),
+        other => format!("{other:?}"),
+    }
+}
