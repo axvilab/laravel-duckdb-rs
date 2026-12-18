@@ -56,13 +56,15 @@ pub(crate) const ALIAS: &str = "app";
 /// the config, or isn't attached yet on a connection without external access; or DuckDB's
 /// error when it can't connect.
 pub async fn attach_app_database() -> Result<()> {
+    // The config is read first: a database DuckDB can't attach is the error to report, whatever
+    // the state of the DuckDB file or its extensions.
+    let app = AppDatabase::from_config()?;
     let manager = manager().await?;
     let name = manager.default_connection();
-    let database = manager.database(name).await?;
     let config = manager.connection_config(name)?;
     let extensions = config.extensions.clone();
     let external_access = config.external_access;
-    let app = AppDatabase::from_config()?;
+    let database = manager.database(name).await?;
 
     database
         .run(Lane::Writer, move |connection| {
