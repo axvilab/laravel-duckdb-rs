@@ -120,11 +120,13 @@ let latest = duck::query!("SELECT max(viewed_at) FROM page_views")
 | `laravel::time::Timestamp` | `TIMESTAMP`, in UTC |
 | `laravel::time::civil::DateTime` | `TIMESTAMP`, its wall clock read as UTC |
 | `laravel::time::civil::Date`, `laravel::time::civil::Time` | `DATE`, `TIME` |
+| `laravel::time::Span` | `INTERVAL`, such as `5.minutes()`; see [Time series](time-series.md#intervals) |
+| `laravel::time::SignedDuration`, `std::time::Duration` | `INTERVAL` without months; `Duration` binds only |
 | `uuid::Uuid` | `UUID`, or text |
 | `serde_json::Value`, `duck::Json<T>` | `JSON`, or text that holds JSON |
 | `Option<T>` | NULL as `None` |
 
-Lists, structs, maps and intervals don't read into Rust types: turn them into JSON in SQL with
+Lists, structs and maps don't read into Rust types: turn them into JSON in SQL with
 `to_json(..)` and read it with `#[db(json)]` or `duck::Json<T>`, as `PathStats` does.
 
 A type of your own binds and reads as one of these, with `Encode` and `Decode`:

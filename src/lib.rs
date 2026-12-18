@@ -65,6 +65,15 @@
 //! from it into Parquet files. DuckDB loads only the [`Extension`]s the config names, installed
 //! ahead of time with `duckdb:extensions:install`.
 //!
+//! # Time series
+//!
+//! A `jiff::Span` binds as an `INTERVAL`, so `time_bucket({every}, viewed_at)` takes
+//! `5.minutes()`, and an `INTERVAL` column reads back as a `Span`.
+//!
+//! # Rust functions in SQL
+//!
+//! [`DuckDb::function`] lets SQL call a Rust function by name, on every connection.
+//!
 //! # Exports
 //!
 //! [`export`] writes a query's rows into a Parquet, CSV or JSON file inside the directories
@@ -96,6 +105,7 @@ mod database;
 mod error;
 mod export;
 mod extension;
+mod function;
 mod job;
 mod maintenance;
 mod manager;
@@ -116,6 +126,7 @@ pub use crate::config::{AccessMode, ByteSize, ConnectionConfig, DuckDbConfig, St
 pub use crate::error::{Error, Result};
 pub use crate::export::{Format, export};
 pub use crate::extension::Extension;
+pub use crate::function::{FunctionArg, FunctionOutput, ScalarFunction};
 pub use crate::maintenance::{Retention, RetentionTable};
 pub use crate::migrations::Migrations;
 #[doc(hidden)]

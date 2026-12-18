@@ -30,3 +30,26 @@ pub mod retention {
         })
     }
 }
+
+/// `guide/functions.md`.
+pub mod functions {
+    use laravel::Application;
+    use laravel::foundation::ApplicationBuilder;
+    use laravel_duckdb::RegistersDuckDb;
+
+    use super::duck_migrations;
+    use crate::functions::{next_number, slugify};
+
+    pub fn configure() -> ApplicationBuilder {
+        Application::configure().duckdb(|duck| {
+            duck.migrations(duck_migrations())
+                .function("slugify", slugify)
+                .function("is_bot", |agent: &str| agent.to_lowercase().contains("bot"))
+                .function("status_class", |status: i32| format!("{}xx", status / 100))
+                .function("parse_version", |text: &str| {
+                    text.trim_start_matches('v').parse::<i64>()
+                })
+                .volatile_function("next_number", next_number);
+        })
+    }
+}

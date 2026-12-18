@@ -1,8 +1,9 @@
 //! The guides' code, run against a test database of its own.
 
-use guide::{app, app_database, appends, exports, one_process, queries, stats, transactions};
+use guide::{app, app_database, appends, exports, functions, one_process, queries, stats, time_series, transactions};
 use laravel::foundation::ApplicationBuilder;
 use laravel::time::civil::date;
+use laravel::time::{Timestamp, ToSpan};
 use laravel_duckdb::{self as duck, RegistersDuckDb};
 
 fn configure() -> ApplicationBuilder {
@@ -123,4 +124,118 @@ async fn the_slow_query_listener_registers_as_the_application_boots() {
 
     assert!(booted.is_ok(), "{booted:?}");
     assert!(ran.is_ok());
+}
+
+fn at(text: &str) -> Timestamp {
+    text.parse().unwrap()
+}
+
+#[laravel::test]
+async fn the_time_series_recipes_of_the_guide_run() {
+    let app = configure().create();
+
+    let (buckets, filled, releases, statuses, last, distinct) = app
+        .scope(async || {
+            duck::query!(
+                "INSERT INTO page_views VALUES
+                     ('/', 200, TIMESTAMP '2026-12-18 10:01:00'),
+                     ('/', 500, TIMESTAMP '2026-12-18 10:03:00'),
+                     ('/pricing', 200, TIMESTAMP '2026-12-18 10:04:00'),
+                     ('/pricing', 404, TIMESTAMP '2026-12-18 10:16:00'),
+                     ('/', 500, TIMESTAMP '2026-12-18 10:17:00');
+                 INSERT INTO deploys VALUES
+                     ('v1', TIMESTAMP '2026-12-18 09:00:00'),
+                     ('v2', TIMESTAMP '2026-12-18 10:10:00');"
+            )
+            .unprepared()
+            .await?;
+            let since = at("2026-12-18T10:00:00Z");
+            let buckets = time_series::views_per_bucket(5.minutes(), since).await?;
+            let filled = time_series::views_without_gaps(5.minutes(), since, at("2026-12-18T10:20:00Z")).await?;
+            let releases = time_series::errors_per_release().await?;
+            let statuses = time_series::statuses_per_path().await?;
+            let last = time_series::last_view_per_path().await?;
+            let distinct = time_series::distinct_paths(since).await?;
+            Ok::<_, duck::Error>((buckets, filled, releases, statuses, last, distinct))
+        })
+        .await
+        .unwrap();
+
+    let bucket = |time: &str, views: i64| time_series::Bucket {
+        bucket: at(time),
+        views,
+    };
+    assert_eq!(
+        buckets,
+        [bucket("2026-12-18T10:00:00Z", 3), bucket("2026-12-18T10:15:00Z", 2)]
+    );
+    assert_eq!(
+        filled,
+        [
+            bucket("2026-12-18T10:00:00Z", 3),
+            bucket("2026-12-18T10:05:00Z", 0),
+            bucket("2026-12-18T10:10:00Z", 0),
+            bucket("2026-12-18T10:15:00Z", 2),
+        ]
+    );
+    let release = |version: &str, errors: i64| time_series::ReleaseErrors {
+        version: version.to_owned(),
+        errors,
+    };
+    assert_eq!(releases, [release("v1", 1), release("v2", 1)]);
+    assert_eq!(
+        statuses,
+        [
+            time_series::Statuses {
+                path: "/".to_owned(),
+                ok: 1,
+                not_found: 0,
+                failed: 2
+            },
+            time_series::Statuses {
+                path: "/pricing".to_owned(),
+                ok: 1,
+                not_found: 1,
+                failed: 0
+            },
+        ]
+    );
+    assert_eq!(last.len(), 2);
+    assert_eq!(last[0].viewed_at, at("2026-12-18T10:17:00Z"));
+    assert_eq!(last[1].status, Some(404));
+    assert_eq!(distinct, Some(2));
+}
+
+#[laravel::test]
+async fn the_functions_of_the_guide_run() {
+    let app = app::functions::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .refresh_duckdb()
+        .create();
+
+    let (slugs, classes, checks) = app
+        .scope(async || {
+            views().await?;
+            let slugs = functions::page_slugs().await?;
+            let classes = functions::views_by_status_class().await?;
+            let checks = duck::query!(
+                "SELECT is_bot('Googlebot/2.1') AND NOT is_bot('Firefox'), parse_version('v12'),
+                        next_number() <> next_number()"
+            )
+            .select_one()
+            .await?;
+            Ok::<_, duck::Error>((slugs, classes, checks))
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(slugs, ["", "pricing"]);
+    assert_eq!(
+        classes,
+        [("2xx".to_owned(), 1), ("4xx".to_owned(), 1), ("5xx".to_owned(), 1)]
+    );
+    let checks = checks.unwrap();
+    assert_eq!(checks.try_get::<bool>(0), Ok(true));
+    assert_eq!(checks.try_get::<i64>(1), Ok(12));
+    assert_eq!(checks.try_get::<bool>(2), Ok(true));
 }

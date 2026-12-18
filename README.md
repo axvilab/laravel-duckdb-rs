@@ -35,6 +35,8 @@ let top = duck::query!("SELECT path, count(*) AS views FROM page_views WHERE vie
 - Retention rules and compaction, run in the server
 - The application's PostgreSQL, SQLite or MySQL database attached as `app`, read-only
 - Exports into Parquet, CSV and JSON, and old rows archived into Parquet by month
+- Intervals bound from `laravel::time` spans, for `time_bucket`, gap filling and `ASOF JOIN`
+- Rust functions and closures that SQL calls by name, on every connection
 - The framework's `db_query` spans, `duck::listen`, and `refresh_duckdb` for tests
 - SQL closed off from files, URLs and settings by default
 
@@ -42,7 +44,7 @@ let top = duck::query!("SELECT path, count(*) AS views FROM page_views WHERE vie
 
 ```toml
 [dependencies]
-laravel-duckdb = "0.1"
+laravel-duckdb = "0.2"
 ```
 
 Register it in `src/app.rs`, with the migrations in `database/duckdb`:
@@ -66,6 +68,8 @@ goes on from here.
 
 - [Start](https://github.com/axvilab/laravel-duckdb-rs/blob/main/docs/index.md)
 - [Queries and types](https://github.com/axvilab/laravel-duckdb-rs/blob/main/docs/guide/queries.md)
+- [Time series](https://github.com/axvilab/laravel-duckdb-rs/blob/main/docs/guide/time-series.md)
+- [Rust functions in SQL](https://github.com/axvilab/laravel-duckdb-rs/blob/main/docs/guide/functions.md)
 - [One process owns the file](https://github.com/axvilab/laravel-duckdb-rs/blob/main/docs/guide/one-process.md)
 - [Settings](https://github.com/axvilab/laravel-duckdb-rs/blob/main/docs/reference/settings.md)
 - [Going live](https://github.com/axvilab/laravel-duckdb-rs/blob/main/docs/further/going-live.md)

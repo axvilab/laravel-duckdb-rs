@@ -11,6 +11,7 @@ use laravel::container::{Container, Registrar};
 use laravel::foundation::{ApplicationBuilder, Host, ServiceProvider};
 
 use crate::database::Lane;
+use crate::function::{Function, ScalarFunction};
 use crate::maintenance::{Retention, exact, retain};
 use crate::manager::{Manager, manager};
 use crate::trace::Listeners;
@@ -82,13 +83,15 @@ impl RegistersDuckDb for ApplicationBuilder {
     }
 }
 
-/// What the application and packages register for DuckDB's default connection: its
-/// [`Migrations`], [`Retention`] rules and compaction.
+/// What the application and packages register for DuckDB: the default connection's
+/// [`Migrations`], [`Retention`] rules and compaction, and the Rust functions SQL calls on every
+/// connection.
 #[derive(Debug, Default)]
 pub struct DuckDb {
     pub(crate) migrations: Migrations,
     pub(crate) retention: Vec<Retention>,
     pub(crate) compaction: Option<Duration>,
+    pub(crate) functions: Vec<Function>,
     /// Whether each test gets a database of its own in memory: `refresh_duckdb`.
     pub(crate) refresh: bool,
     /// Whether the service provider registered itself already, when `.duckdb(..)` runs twice.
@@ -120,6 +123,39 @@ impl DuckDb {
     /// don't put it off. While it copies, writes wait and running queries are cancelled.
     pub fn compaction(&mut self, interval: impl Into<ZonedDateTimeArithmetic>) -> &mut Self {
         self.compaction = Some(exact(interval));
+
+        self
+    }
+
+    /// Lets SQL call `function` as `name`, on every connection, the readers' and the writer's:
+    ///
+    /// ```ignore
+    /// duck.function("slugify", |title: &str| title.to_lowercase().replace(' ', "-"));
+    /// ```
+    ///
+    /// and then `SELECT slugify(title) FROM posts`. It takes up to four arguments of the
+    /// [`FunctionArg`](crate::FunctionArg) types and returns a
+    /// [`FunctionOutput`](crate::FunctionOutput): an `Option` returns NULL, and a `Result`'s error
+    /// fails the query with its message. A row whose argument is NULL is NULL without a call, and
+    /// a panic fails the query too.
+    ///
+    /// DuckDB may call it once for the same arguments, such as for a constant; one that returns
+    /// something else each time, such as a random value, registers with
+    /// [`volatile_function`](Self::volatile_function).
+    ///
+    /// The name is letters, digits and underscores, not starting with a digit, and registered
+    /// once: otherwise the database doesn't open.
+    pub fn function<Args: 'static>(&mut self, name: &str, function: impl ScalarFunction<Args>) -> &mut Self {
+        self.functions.push(Function::new::<_, Args, false>(name, function));
+
+        self
+    }
+
+    /// Lets SQL call `function` as `name`, as [`function`](Self::function) does, and calls it for
+    /// every row, never once for the same arguments: for a function that returns something
+    /// else each time, such as a random value or the time.
+    pub fn volatile_function<Args: 'static>(&mut self, name: &str, function: impl ScalarFunction<Args>) -> &mut Self {
+        self.functions.push(Function::new::<_, Args, true>(name, function));
 
         self
     }

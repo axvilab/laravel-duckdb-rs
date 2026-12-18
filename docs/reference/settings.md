@@ -99,6 +99,8 @@ The builder `duck` takes:
 | `.migrations(duck_migrations())` | the migrations of [`migrations!`](../guide/migrations.md) |
 | `.retention(Retention::table(..).keep(..))` | a [retention rule](../guide/retention.md) |
 | `.compaction(interval)` | compacts the default connection's file in the server every `interval` |
+| `.function("slugify", slugify)` | a [Rust function](../guide/functions.md) SQL calls by name, on every connection |
+| `.volatile_function("next_number", next_number)` | the same, called for every row |
 
 Calling `.duckdb(..)` again adds to the first call. A package reaches the same builder with
 `app.duckdb()` and `DuckDbRegistrar` in its service provider. `.refresh_duckdb()` on a test
