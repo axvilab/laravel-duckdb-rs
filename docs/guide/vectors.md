@@ -101,7 +101,7 @@ pub async fn similar_to_document(document_id: i64) -> duck::Result<Vec<Similar>>
 | `array_inner_product(a, b)`, `array_cosine_similarity(a, b)` | the dot product, the cosine | largest: `ORDER BY .. DESC` |
 
 They're built into DuckDB and need no extension. DuckDB reads every row to find the nearest
-ones, which is exact and fast enough for most applications: about 50 milliseconds for a hundred
+ones, which is exact and fast enough for most applications: about 55 milliseconds for a hundred
 thousand embeddings of 384 floats, on four threads. A `WHERE` on other columns, such as a
 language or a date, makes it faster.
 

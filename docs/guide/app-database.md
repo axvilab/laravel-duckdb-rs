@@ -15,7 +15,7 @@ Laravel Rust's `database` config (`DATABASE_URL`).
 Enable the feature for the application's database, in `Cargo.toml`:
 
 ```toml
-laravel-duckdb = { version = "0.1", features = ["postgres"] } # or "sqlite", "mysql"
+laravel-duckdb = { version = "0.3", features = ["postgres"] } # or "sqlite", "mysql"
 ```
 
 and the extension, and the attach, in `.env`:
@@ -58,6 +58,32 @@ current, and a query that scans a large table loads that database too: run such 
 heavy lane, and archive old rows (see [Exports and archives](export-archive.md)).
 
 A write to `app.orders` fails: the database is attached read-only.
+
+## Who does the work
+
+Attaching is about convenience and joins, not speed. DuckDB's `postgres` extension sends to
+PostgreSQL whatever PostgreSQL can run itself: a report over `app.orders` with `date_trunc`, a
+filter and a `GROUP BY` reaches PostgreSQL as one `COPY (SELECT .. GROUP BY ..)`, so it runs at
+PostgreSQL's speed and on its CPU. When the query uses something only DuckDB has, such as
+`time_bucket`, DuckDB reads the columns it needs over several connections and groups them itself:
+faster for a large scan, but PostgreSQL still reads and sends every row.
+
+On 10 million orders, a three-year report per month and country took about 2.9 s through the
+attached database, the same as in PostgreSQL alone, 0.7 s with `time_bucket`, and 60 ms once the
+rows were copied into a DuckDB table. For a report that runs often, copy its rows in, for example
+with an `INSERT INTO .. SELECT .. FROM app.orders` in a tick, or archive them. For a narrow report
+that PostgreSQL answers from an index, such as one month, PostgreSQL alone is the better choice.
+
+## Columns with a time zone
+
+`timestamps()` makes `timestamp` columns, which DuckDB truncates and groups without help. Columns
+made by `timestamps_tz()` are `timestamp with time zone`: `date_trunc` on them needs the `icu`
+extension (`DUCKDB_EXTENSIONS=postgres,icu`), and then cuts days and months in the time zone of
+the machine. Convert to UTC first so the groups don't depend on the server:
+
+```sql
+SELECT date_trunc('month', timezone('UTC', created_at)) AS month, count(*) FROM app.orders GROUP BY ALL
+```
 
 ## When it's attached
 
