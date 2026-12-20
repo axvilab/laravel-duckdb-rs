@@ -281,3 +281,87 @@ fn a_query_shows_its_sql_but_not_its_values() {
     assert!(shown.contains("SELECT ?"), "{shown}");
     assert!(!shown.contains("hunter2"), "{shown}");
 }
+
+/// The events with `status` at least `min_status` when it's set, and a path among `paths` when
+/// there are any, sorted by `sort`.
+fn filtered(min_status: Option<i32>, paths: &[&str], sort: &str) -> duck::Result<duck::Query<'static>> {
+    let mut query = duck::QueryBuilder::new("SELECT * FROM events WHERE true");
+    if let Some(min_status) = min_status {
+        query.push(" AND status >= ").push_bind(min_status);
+    }
+    if !paths.is_empty() {
+        query.push(" AND path IN (").push_bind_list(paths).push(")");
+    }
+    query
+        .push(" ORDER BY ")
+        .push_column(sort, &["id", "status"])?
+        .push(" DESC");
+
+    Ok(query.build())
+}
+
+#[laravel::test(app = common::memory)]
+async fn a_built_query_binds_its_filters_and_sorts_by_an_allowed_column() {
+    events().await;
+
+    let all: Vec<i64> = filtered(None, &[], "id")
+        .unwrap()
+        .select_as::<Event>()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|event| event.id)
+        .collect();
+    let failing = filtered(Some(500), &[], "status")
+        .unwrap()
+        .select_as::<Event>()
+        .await
+        .unwrap();
+    let by_path = filtered(None, &["/b", "/c"], "id")
+        .unwrap()
+        .select_as::<Event>()
+        .await
+        .unwrap();
+    let injected = filtered(None, &["/a' OR '1' = '1"], "id")
+        .unwrap()
+        .select()
+        .await
+        .unwrap();
+
+    assert_eq!(all, [3, 2, 1]);
+    assert_eq!(failing.len(), 1);
+    assert_eq!(failing[0].id, 2);
+    assert_eq!(by_path.len(), 1);
+    assert_eq!(by_path[0].id, 3);
+    assert!(injected.is_empty());
+    assert!(matches!(
+        filtered(None, &[], "id; DROP TABLE events"),
+        Err(Error::ColumnNotAllowed(ref name)) if name == "id; DROP TABLE events"
+    ));
+}
+
+#[laravel::test(app = common::memory)]
+async fn a_built_query_runs_with_every_method() {
+    events().await;
+
+    let mut count = duck::QueryBuilder::new("SELECT count(*) FROM events WHERE status = ");
+    count.push_bind(200);
+    let mut delete = duck::QueryBuilder::new("DELETE FROM events WHERE ");
+    delete.push_column("id", &["id"]).unwrap().push(" = ").push_bind(1_i64);
+
+    assert_eq!(count.build().scalar::<i64>().await.unwrap(), Some(1));
+    assert_eq!(delete.build().execute().await.unwrap(), 1);
+}
+
+#[laravel::test(app = common::memory)]
+async fn a_built_query_with_an_empty_list_fails_instead_of_matching_nothing() {
+    let mut query = duck::QueryBuilder::new("SELECT 1 WHERE 1 IN (");
+    query.push_bind_list(Vec::<i64>::new()).push(")");
+
+    let error = query.build().select().await.unwrap_err();
+
+    assert!(
+        matches!(error, Error::Query(ref message) if message.contains("empty list")),
+        "{error}"
+    );
+}

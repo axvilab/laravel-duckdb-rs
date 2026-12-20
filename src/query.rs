@@ -1,4 +1,5 @@
-//! [`Query`], which [`query!`](crate::query!) builds, and the named connections it runs on.
+//! [`Query`], which [`query!`](crate::query!) and [`QueryBuilder`](crate::QueryBuilder) build,
+//! and the named connections it runs on.
 
 use std::fmt;
 use std::marker::PhantomData;
@@ -13,7 +14,8 @@ use crate::trace::{timed, traced};
 use crate::transaction::{Link, Transaction, joined, transaction_on, transaction_with_attempts_on};
 use crate::{Decode, DuckDbConfig, Encode, Error, FromRow, IntoRow, Param, Result, Row};
 
-/// A query that [`query!`](crate::query!) built. It runs when one of its methods is awaited.
+/// A query that [`query!`](crate::query!) or [`QueryBuilder`](crate::QueryBuilder) built. It runs
+/// when one of its methods is awaited.
 ///
 /// Reads (`select`, `select_one`, `select_as`, `select_one_as`, `scalar`) run on the quick
 /// readers, or on the heavy readers after [`heavy`](Self::heavy). Writes (`execute`,
@@ -85,6 +87,13 @@ impl Query<'static> {
 }
 
 impl Query<'_> {
+    /// The query, failing when it runs if a list binding was empty.
+    pub(crate) const fn failing_on_empty_list(mut self, empty_list: bool) -> Self {
+        self.empty_list = empty_list;
+
+        self
+    }
+
     const fn on(target: Target) -> Self {
         Self {
             target,
@@ -238,7 +247,10 @@ impl Query<'_> {
     /// Takes the SQL and its values, or the error of a binding that can't run.
     fn prepared(&mut self) -> Result<(String, Vec<Value>)> {
         if self.empty_list {
-            return Err(Error::Query("`{...values}` expanded an empty list".to_owned()));
+            return Err(Error::Query(
+                "an empty list can't bind: `IN ()` isn't SQL, so leave the condition out when the list is empty"
+                    .to_owned(),
+            ));
         }
         let params = std::mem::take(&mut self.params)
             .into_iter()

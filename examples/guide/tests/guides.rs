@@ -33,16 +33,23 @@ async fn views() -> duck::Result<()> {
 async fn the_queries_of_the_guide_run() {
     let app = configure().create();
 
-    let (stats, row, scalars, bindings, deleted) = app
+    let (stats, row, scalars, bindings, built, deleted) = app
         .scope(async || {
             views().await?;
+            let filters = queries::ViewFilters {
+                min_status: Some(400),
+                paths: Vec::new(),
+                sort: "viewed_at".to_owned(),
+                descending: true,
+            };
+            let built = queries::filtered_views(&filters).await?;
             let stats = queries::path_stats().await?;
             let row = queries::rows().await?;
             let scalars = queries::scalars().await?;
             let filter = queries::Filter { status: 500 };
             let bindings = queries::bindings("/", &["/", "/pricing"], &filter).await?;
             let deleted = queries::writes().await?;
-            Ok::<_, duck::Error>((stats, row, scalars, bindings, deleted))
+            Ok::<_, duck::Error>((stats, row, scalars, bindings, built, deleted))
         })
         .await
         .unwrap();
@@ -56,6 +63,13 @@ async fn the_queries_of_the_guide_run() {
     assert_eq!(
         (bindings.0.len(), bindings.1.len(), bindings.2.len(), bindings.3.len()),
         (2, 3, 1, 3)
+    );
+    assert_eq!(
+        built
+            .iter()
+            .map(|view| (view.path.as_str(), view.status))
+            .collect::<Vec<_>>(),
+        [("/pricing", 404), ("/", 500)]
     );
     assert_eq!(deleted, 1);
 }

@@ -4,6 +4,22 @@ All notable changes to this package are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the package follows
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- `duck::QueryBuilder`, which puts a query together at run time, such as with optional filters
+  and a sort column a request picks: `new(sql)`, `push(sql)` for SQL written in the code,
+  `push_bind(value)` and `push_bind_list(values)` with the same types as `duck::query!`,
+  `push_column(name, allowed)`, which appends a quoted column only when it's in the allowed list
+  and a plain column name, and `build()`, which returns the same `duck::Query`.
+- `duck::Error::ColumnNotAllowed`, from `push_column`.
+- Guide: Putting a query together at run time.
+
+### Changed
+
+- An empty list binding fails with a message that says to leave the condition out.
+
 ## [0.3.0] - 2026-12-19
 
 ### Added

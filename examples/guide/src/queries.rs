@@ -107,3 +107,33 @@ impl Decode for Path {
         String::decode(row, index).map(Path)
     }
 }
+
+pub struct ViewFilters {
+    pub min_status: Option<i32>,
+    pub paths: Vec<String>,
+    pub sort: String,
+    pub descending: bool,
+}
+
+#[derive(duck::FromRow)]
+pub struct View {
+    pub path: String,
+    pub status: i32,
+    pub viewed_at: Timestamp,
+}
+
+pub async fn filtered_views(filters: &ViewFilters) -> duck::Result<Vec<View>> {
+    let mut query = duck::QueryBuilder::new("SELECT path, status, viewed_at FROM page_views WHERE true");
+    if let Some(min_status) = filters.min_status {
+        query.push(" AND status >= ").push_bind(min_status);
+    }
+    if !filters.paths.is_empty() {
+        query.push(" AND path IN (").push_bind_list(&filters.paths).push(")");
+    }
+    query
+        .push(" ORDER BY ")
+        .push_column(&filters.sort, &["path", "status", "viewed_at"])?;
+    query.push(if filters.descending { " DESC" } else { " ASC" });
+
+    query.build().select_as::<View>().await
+}
