@@ -142,7 +142,7 @@ mod tests {
         query.push_bind_list(Vec::<i64>::new()).push(")");
 
         assert!(query.empty_list);
-        assert!(query.params.is_empty());
+        assert_eq!(query.params, []);
     }
 
     #[test]

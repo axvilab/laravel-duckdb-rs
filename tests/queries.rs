@@ -333,7 +333,7 @@ async fn a_built_query_binds_its_filters_and_sorts_by_an_allowed_column() {
     assert_eq!(failing[0].id, 2);
     assert_eq!(by_path.len(), 1);
     assert_eq!(by_path[0].id, 3);
-    assert!(injected.is_empty());
+    assert_eq!(injected.len(), 0);
     assert!(matches!(
         filtered(None, &[], "id; DROP TABLE events"),
         Err(Error::ColumnNotAllowed(ref name)) if name == "id; DROP TABLE events"
