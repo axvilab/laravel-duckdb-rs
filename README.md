@@ -29,6 +29,7 @@ let top = duck::query!("SELECT path, count(*) AS views FROM page_views WHERE vie
 ## Features
 
 - `duck::query!` with typed rows, on threads of their own, so a slow report never holds up a page
+- `duck::QueryBuilder` for queries put together at run time: optional filters, a sort column from an allowed list
 - Fast inserts with `duck::append`, written in batches
 - Transactions, and migrations compiled into the binary that run as the file opens
 - The server owns the file; another process gets a clear error with its PID

@@ -21,6 +21,9 @@
 //! # }
 //! ```
 //!
+//! [`QueryBuilder`] puts a query together at run time, for conditions that are there only when a
+//! filter is set, or a sort column a request picks; it builds the same [`Query`].
+//!
 //! Add it to the application with [`RegistersDuckDb::duckdb`], and set `DUCKDB_PATH`
 //! ([`DuckDbConfig`] lists every setting).
 //!
@@ -107,6 +110,7 @@ mod append;
 mod archive;
 #[cfg(feature = "app-database")]
 mod attach;
+mod builder;
 mod commands;
 mod config;
 mod database;
@@ -131,6 +135,7 @@ pub use crate::app::{DuckDb, DuckDbRegistrar, RegistersDuckDb, close, is_owner};
 pub use crate::append::{IntoRow, append, flush};
 #[cfg(feature = "app-database")]
 pub use crate::attach::attach_app_database;
+pub use crate::builder::QueryBuilder;
 pub use crate::config::{AccessMode, ByteSize, ConnectionConfig, DuckDbConfig, Storage};
 pub use crate::error::{Error, Result};
 pub use crate::export::{Format, export};

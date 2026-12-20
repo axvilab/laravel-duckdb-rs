@@ -28,7 +28,8 @@ let structs = duck::query!("SELECT {{'path': path}} AS item FROM page_views").se
 ```
 
 A binding can't stand inside quotes or a comment, and `?` or `$1` parameters are refused: the
-macro says so as the code compiles. An empty list for `{...paths}` fails when the query runs.
+macro says so as the code compiles. An empty list for `{...paths}` fails when the query runs, as
+`IN ()` isn't SQL: leave the condition out when the list is empty, as the next section does.
 
 ## Run it
 
@@ -108,6 +109,64 @@ let latest = duck::query!("SELECT max(viewed_at) FROM page_views")
     .await?;
 ```
 
+## Putting a query together at run time
+
+`duck::query!` takes one SQL literal. When a condition is there only if a filter is set, or a
+request picks the sort column, `duck::QueryBuilder` puts the query together piece by piece and
+`build()` returns the same query, with the same methods:
+
+```rust
+pub struct ViewFilters {
+    pub min_status: Option<i32>,
+    pub paths: Vec<String>,
+    pub sort: String,
+    pub descending: bool,
+}
+
+#[derive(duck::FromRow)]
+pub struct View {
+    pub path: String,
+    pub status: i32,
+    pub viewed_at: Timestamp,
+}
+
+pub async fn filtered_views(filters: &ViewFilters) -> duck::Result<Vec<View>> {
+    let mut query = duck::QueryBuilder::new("SELECT path, status, viewed_at FROM page_views WHERE true");
+    if let Some(min_status) = filters.min_status {
+        query.push(" AND status >= ").push_bind(min_status);
+    }
+    if !filters.paths.is_empty() {
+        query.push(" AND path IN (").push_bind_list(&filters.paths).push(")");
+    }
+    query.push(" ORDER BY ").push_column(&filters.sort, &["path", "status", "viewed_at"])?;
+    query.push(if filters.descending { " DESC" } else { " ASC" });
+
+    query.build().select_as::<View>().await
+}
+```
+
+| Method | Appends |
+| --- | --- |
+| `QueryBuilder::new(sql)` | starts the query with `sql` |
+| `push(sql)` | `sql` as it is |
+| `push_bind(value)` | a parameter bound to `value`, as `{value}` does, with the same types |
+| `push_bind_list(values)` | a parameter for each item, separated by commas, as `{...values}` does |
+| `push_column(name, allowed)` | the column `name`, quoted, when it's one of `allowed` |
+
+**`push` takes only SQL written in the code.** Its text becomes part of the query as it is, so a
+value from a request, a form or the database never goes through it: bind values with `push_bind`
+and `push_bind_list`, and take a column name from a request with `push_column`. Don't write `?`
+or `$1` parameters in pushed text either; `push_bind` places them.
+
+`push_column` takes a name only when it's in the list the code gives and is a plain column name
+of letters, digits and underscores, not starting with a digit. Anything else, such as
+`viewed_at; DROP TABLE page_views`, returns `duck::Error::ColumnNotAllowed` and appends nothing.
+Write a direction or a table before the column with `push`, as `ORDER BY` and `DESC` are above.
+
+The query runs on the default connection, in the task's transaction when there's one. A
+`push_bind_list` of an empty list fails when the query runs, as `{...paths}` does, so leave the
+condition out when the list is empty, as `filtered_views` does.
+
 ## Types
 
 | Rust | DuckDB |
@@ -183,6 +242,7 @@ let archived = duck::query!(duck::connection("archive")?, "SELECT count(*) FROM 
 - `duck::Error::Query`: DuckDB refused the SQL, with its message.
 - `duck::Error::Timeout` and `duck::Error::Cancelled`: the query ran out of time or was stopped.
 - ``duck::Error::UnknownConnection``: ``there's no DuckDB connection named `archive` ``.
+- ``duck::Error::ColumnNotAllowed``: ``push_column`` was given a column outside its list.
 - ``duck::Error::PathNotAllowed``: the SQL reads a file outside the allowed directories;
   [Security](../further/security.md) explains.
 

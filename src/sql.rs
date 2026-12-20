@@ -26,6 +26,13 @@ pub(crate) fn is_table_name(name: &str) -> bool {
             .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
 }
 
+/// Whether `name` is a plain identifier: letters, digits and underscores, not starting with a
+/// digit.
+pub(crate) fn is_identifier(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -38,5 +45,10 @@ mod tests {
         assert!(is_table_name("app.public.orders"));
         assert!(!is_table_name("orders; DROP TABLE x"));
         assert!(!is_table_name("a..b"));
+        assert!(is_identifier("started_at"));
+        assert!(is_identifier("_x1"));
+        assert!(!is_identifier("1x"));
+        assert!(!is_identifier("a b"));
+        assert!(!is_identifier("ä"));
     }
 }

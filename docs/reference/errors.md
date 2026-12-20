@@ -38,6 +38,7 @@ match duck::query!("SELECT count(*) FROM page_views").scalar::<i64>().await {
 | `AppDatabase(message)` | the application's database can't be attached | the message says why |
 | `PathNotAllowed(path)` | a file outside the allowed directories | `DuckDbConfig::allow_directory` |
 | `Decode { column, message }` | a column is missing, or its value doesn't read as the type asked for | fix the query or the field's type |
+| `ColumnNotAllowed(name)` | `QueryBuilder::push_column` was given a column that isn't in its list, or isn't a plain column name | check the name against the columns the query allows; answer the request with an error |
 | `Query(message)` | DuckDB refused the query or the connection, with its message | |
 
 `duck::Error` is `#[non_exhaustive]`: a `match` needs a last arm for the rest.

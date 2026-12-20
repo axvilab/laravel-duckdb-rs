@@ -89,6 +89,9 @@ pub enum Error {
         /// What went wrong.
         message: String,
     },
+    /// [`QueryBuilder::push_column`](crate::QueryBuilder::push_column) was given a column that
+    /// isn't one of those the code allows, or isn't a plain column name. Holds the name.
+    ColumnNotAllowed(String),
     /// DuckDB refused the query or the connection, with its message.
     Query(String),
 }
@@ -212,6 +215,7 @@ impl fmt::Display for Error {
                 path.display()
             ),
             Self::Decode { column, message } => write!(f, "the DuckDB column `{column}` can't be read: {message}"),
+            Self::ColumnNotAllowed(name) => write!(f, "`{name}` isn't one of the columns this DuckDB query allows"),
             Self::Query(message) => f.write_str(message),
         }
     }
