@@ -16,7 +16,7 @@ adds attaching it to DuckDB and `duckdb:archive`, for the database the applicati
 | `mysql` | the application's MySQL or MariaDB database, through DuckDB's `mysql` extension |
 
 ```toml
-laravel-duckdb = { version = "0.3", features = ["postgres"] }
+laravel-duckdb = { version = "0.4", features = ["postgres"] }
 ```
 
 Each feature also turns on Laravel Rust's driver for that database, as the application does

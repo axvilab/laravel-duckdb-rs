@@ -15,7 +15,7 @@ Laravel Rust's `database` config (`DATABASE_URL`).
 Enable the feature for the application's database, in `Cargo.toml`:
 
 ```toml
-laravel-duckdb = { version = "0.3", features = ["postgres"] } # or "sqlite", "mysql"
+laravel-duckdb = { version = "0.4", features = ["postgres"] } # or "sqlite", "mysql"
 ```
 
 and the extension, and the attach, in `.env`:

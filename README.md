@@ -48,7 +48,7 @@ let top = duck::query!("SELECT path, count(*) AS views FROM page_views WHERE vie
 
 ```toml
 [dependencies]
-laravel-duckdb = "0.3"
+laravel-duckdb = "0.4"
 ```
 
 Register it in `src/app.rs`, with the migrations in `database/duckdb`:
