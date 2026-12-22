@@ -3,7 +3,7 @@ members = ["macros", "examples/guide", "examples/guide/stats-package"]
 
 [package]
 name = "laravel-duckdb"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT OR Apache-2.0"
@@ -36,8 +36,8 @@ no-default-features = true
 features = ["postgres", "sqlite", "mysql"]
 
 [dependencies]
-laravel-duckdb-macros = { version = "=0.4.0", path = "macros" }
-laravel-rust = { version = "0.4", default-features = false }
+laravel-duckdb-macros = { version = "=0.5.0", path = "macros" }
+laravel-rust = { version = "0.5", default-features = false }
 duckdb = { version = "~1.20001.0", default-features = false, features = ["vscalar"] }
 tokio = { version = "1", features = ["sync", "time", "rt"] }
 jiff = "1"
@@ -49,7 +49,7 @@ url = { version = "2", optional = true }
 percent-encoding = { version = "2", optional = true }
 
 [dev-dependencies]
-laravel-rust = { version = "0.4", default-features = false }
+laravel-rust = { version = "0.5", default-features = false }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

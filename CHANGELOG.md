@@ -6,6 +6,12 @@ All notable changes to this package are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-22
+
+### Changed
+
+- Laravel Rust 0.5 is required.
+
 ## [0.4.0] - 2026-12-21
 
 ### Added
