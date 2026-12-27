@@ -6,7 +6,7 @@ order: 1
 
 # Installation
 
-This page adds DuckDB to a Laravel Rust 0.5 application. At the end, the server opens a DuckDB file
+This page adds DuckDB to a Laravel Rust 0.7 application. At the end, the server opens a DuckDB file
 as it starts and runs your DuckDB migrations.
 
 ## Add the crate
@@ -15,7 +15,7 @@ In `Cargo.toml`:
 
 ```toml
 [dependencies]
-laravel-duckdb = "0.5"
+laravel-duckdb = "0.6"
 ```
 
 DuckDB is C++, compiled from source into your binary. The first build takes several minutes, and
